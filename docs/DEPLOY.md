@@ -47,6 +47,13 @@ sudo env PM_KEEP_BACKUPS=2147483646 deploy/deploy.sh <完整的 40 位提交 SHA
 
 可选环境变量：`PM_APP_DIR`、`PM_BACKUP_ROOT`、`PM_KEEP_BACKUPS`（脚本默认 5，本项目每次部署或回滚显式传 `2147483646`，保留所有历史备份）、`PM_HEALTH_TIMEOUT`、`PM_MARKET_TIMEOUT`、`PM_COMPOSE_FILES`（默认 `compose.yaml`，以空格分隔多个文件）。
 
+### 恢复 TEST 1 时启动请求超时
+
+2026-12-01 部署时，恢复原先运行的 TEST 1 所用的 `/api/test/start?account_id=1` 请求超过脚本的 30 秒等待时间。脚本退出时，服务和 TEST 1 实际已在运行。遇到相同情况，先做两项只读核对。
+
+1. 读取 `/api/health`，核对应用 `revision` 为目标 SHA、执行模式为 TEST、LIVE 已关闭，钱包状态与部署前一致（未配置或锁定）。
+2. 登录后读取 `/api/dashboard?mode=TEST&account_id=1&details=summary`。若 `strategy.status` 为 `RUNNING`，继续核验服务健康、行情订阅与扫描恢复、账户参数、账本与停机备份的一致性，以及既有封存录制分段的 SHA-256，无需重复启动或回滚。若读不到结果或状态不符，先查明原因，再决定下一步。
+
 ### 从十账户版本升级
 
 TEST 2–10 须暂停且没有持仓、待处理订单、未完成的结算或账本恢复事项。保持旧应用运行以完成升级预检。旧部署脚本只接受升级前后账户数相同，首次升级从已验证的目标提交取新版脚本，在原程序目录运行。下面的临时副本属于 root 且在命令结束后删除。用实际已验证的完整 SHA 替换示例占位符。

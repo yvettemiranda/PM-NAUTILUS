@@ -356,16 +356,15 @@ def test_late_live_subscription_inherits_latest_tick_before_cached_snapshot(tmp_
             await one.sync_subscriptions()
             await settle_tasks()
             hub.message(public_book(t), {t.token_id})
-            with pytest.raises(ConnectionError):
-                hub.message(
-                    dict(
-                        event_type="tick_size_change",
-                        asset_id=t.token_id,
-                        market=t.condition_id,
-                        new_tick_size="0.01",
-                    ),
-                    {t.token_id},
-                )
+            hub.message(
+                dict(
+                    event_type="tick_size_change",
+                    asset_id=t.token_id,
+                    market=t.condition_id,
+                    new_tick_size="0.01",
+                ),
+                {t.token_id},
+            )
             assert test.tokens[t.token_id].tick == 10_000
             assert live.tokens[t.token_id].tick == 1_000
             hub.message(public_book(t, timestamp=1001, bid="0.01", ask="0.02"), {t.token_id})
@@ -480,16 +479,15 @@ def test_scan_cannot_roll_back_tick_received_after_an_earlier_gamma_page(tmp_pat
         hub.message(public_book(t), {t.token_id})
         scan = asyncio.create_task(service.scan())
         await asyncio.wait_for(second_page.wait(), 1)
-        with pytest.raises(ConnectionError):
-            hub.message(
-                dict(
-                    event_type="tick_size_change",
-                    asset_id=t.token_id,
-                    market=t.condition_id,
-                    new_tick_size="0.01",
-                ),
-                {t.token_id},
-            )
+        hub.message(
+            dict(
+                event_type="tick_size_change",
+                asset_id=t.token_id,
+                market=t.condition_id,
+                new_tick_size="0.01",
+            ),
+            {t.token_id},
+        )
         hub.message(public_book(t, timestamp=1001, bid="0.01", ask="0.02"), {t.token_id})
         release_page.set()
         await scan
@@ -753,6 +751,62 @@ def test_shared_subscriptions_compact_large_filter_reduction_with_fresh_moved_bo
             }
             assert subscribed == selected - continuous
             assert len(subscribed) == 49
+        finally:
+            await service.close()
+            await hub.close()
+            runtime.close()
+
+    asyncio.run(run())
+
+
+def test_socket_tick_refresh_preserves_other_book_and_rejects_old_snapshot(tmp_path, monkeypatch):
+    async def run():
+        socket = IdleSocket()
+        monkeypatch.setattr("pm_nautilus.market.connect", lambda *_args, **_kwargs: socket)
+        runtime, _, token = setup(tmp_path)
+        sibling = replace(token, token_id="2", direction="NO")
+        runtime.add_tokens([sibling])
+        hub = PublicMarketHub()
+        service = MarketService(runtime, hub=hub)
+
+        async def send(messages):
+            count = socket.sent.count("PONG")
+            await socket.queue.put(json.dumps(messages))
+            await socket.queue.put("PING")
+            async with asyncio.timeout(3):
+                while socket.sent.count("PONG") == count:
+                    await asyncio.sleep(0)
+
+        try:
+            await service.sync_subscriptions()
+            await send([public_book(token), public_book(sibling)])
+            group, task = next(iter(hub.tasks.items()))
+            sibling_revision = runtime.books[sibling.token_id].revision
+            await send(
+                [
+                    dict(
+                        event_type="tick_size_change",
+                        asset_id=token.token_id,
+                        market=token.condition_id,
+                        timestamp="1010",
+                        old_tick_size="0.001",
+                        new_tick_size="0.01",
+                    ),
+                    public_book(token, timestamp=1009),
+                ]
+            )
+            assert not runtime.books[token.token_id].ready
+            assert not hub.runtime.books[token.token_id].ready
+            assert runtime.books[sibling.token_id].ready
+            assert runtime.books[sibling.token_id].revision == sibling_revision
+            operations = [json.loads(msg) for msg in socket.sent if '"operation"' in msg]
+            assert operations == [
+                {"operation": "unsubscribe", "assets_ids": [token.token_id]},
+                {"operation": "subscribe", "assets_ids": [token.token_id]},
+            ]
+            await send([public_book(token, timestamp=1011, bid="0.01", ask="0.02")])
+            assert runtime.books[token.token_id].ready and hub.tasks[group] is task
+            assert runtime.books[token.token_id].timestamp == 1_011_000_000
         finally:
             await service.close()
             await hub.close()

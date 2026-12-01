@@ -1,6 +1,9 @@
 """Read-only custody proof fixtures; no wallet, signatures, broadcasts or HTTP."""
 
 from copy import deepcopy
+from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -12,6 +15,7 @@ from pm_nautilus.position_custody import (
     UINT256_MAX,
     token_id,
 )
+from pm_nautilus.redemption import PolygonWallet, RedemptionCheckError
 from test_live_readiness import Client, Response, check, page, statuses
 
 
@@ -56,7 +60,7 @@ class ReadRPC:
         if method == "eth_blockNumber":
             return "0x123"
         if method == "eth_getCode":
-            assert params == [CTF, "0x123"]
+            assert params == [CTF, self.block]
             return "0x01"
         pytest.fail("Only chain ID, block and code reads are allowed")
 
@@ -125,6 +129,56 @@ def test_either_binary_outcome_can_be_a_proven_loss(collateral):
 
 def test_unknown_collateral_cannot_use_a_supported_redemption_proof():
     assert PositionCustody(ReadRPC("0x" + "33" * 20), FUNDER).is_resolved_zero(position()) is False
+
+
+def test_owned_loss_uses_confirmed_block_exact_balances_and_standard_identity():
+    claim = {
+        "neg_risk": False,
+        "amount": 0,
+        "condition_id": CONDITION,
+        "token_id": "123",
+        "rights": {"123": 1_000_025},
+        "payouts": {"123": 0, "456": 1_000_000},
+    }
+    rpc = ReadRPC()
+    reader = PositionCustody(rpc, FUNDER, confirmations=32)
+    assert reader.verify_owned_loss(claim) == "0x103"
+    assert all(block == "0x103" for _, _, block in rpc.calls)
+    rpc.balance_map[123] += 1
+    with pytest.raises(ValueError):
+        reader.verify_owned_loss(claim)
+    rpc.balance_map[123] -= 1
+    rpc.balance_map[456] = 1
+    with pytest.raises(ValueError):
+        reader.verify_owned_loss(claim)
+    rpc.balance_map[456] = 0
+    rpc.denominator, rpc.numerators = UINT256_MAX, [1, UINT256_MAX - 1]
+    with pytest.raises(ValueError):
+        reader.verify_owned_loss(claim)
+    with pytest.raises(ValueError):
+        reader.verify_owned_loss(dict(claim, neg_risk=True))
+
+
+def test_zero_payout_wallet_rechecks_latest_custody_after_deep_proof(monkeypatch):
+    claim = {
+        "neg_risk": False,
+        "amount": 0,
+        "condition_id": CONDITION,
+        "token_id": "123",
+        "rights": {"123": 1_000_025},
+        "payouts": {"123": 0, "456": 1_000_000},
+    }
+    wallet = PolygonWallet.__new__(PolygonWallet)
+    wallet.funder, wallet.preflight = FUNDER, Mock()
+    wallet.w3 = SimpleNamespace(provider=SimpleNamespace(endpoint_uri="https://example.invalid"))
+    wallet.owned_balances = Mock(return_value={"123": 1_000_025, "456": 0})
+    monkeypatch.setattr("pm_nautilus.redemption.httpx.Client", lambda **_: nullcontext(object()))
+    monkeypatch.setattr("pm_nautilus.preflight.PublicRPC", lambda *_: ReadRPC())
+    assert wallet.verify_zero_payout(claim) == "0x103"
+    wallet.owned_balances.return_value["123"] -= 1
+    with pytest.raises(RedemptionCheckError, match="当前链上份额"):
+        wallet.verify_zero_payout(claim)
+    assert wallet.preflight.call_count == 2
 
 
 def test_bare_string_is_not_a_set_of_custody_token_ids():

@@ -182,7 +182,7 @@ def test_metadata_disagreement_or_lookup_failure_never_posts(tmp_path):
             with pytest.raises(OrderTermsError):
                 await client._submit_limit_order(SimpleNamespace(order=order), None)
             client._http_client.get_clob_market_info.side_effect = ConnectionError("offline")
-            with pytest.raises(ConnectionError):
+            with pytest.raises(ValueError, match="市场签名参数查询暂时不可用"):
                 await client._submit_limit_order(SimpleNamespace(order=order), None)
             client._http_client.create_order.assert_not_called()
             client._post_signed_order.assert_not_awaited()

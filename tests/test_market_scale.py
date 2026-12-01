@@ -37,6 +37,7 @@ def test_consumer_allowed_matches_original_full_intersection(tmp_path):
             runtime = SimpleNamespace(monitored=monitored, market_availability=unavailable)
             service = MarketService.__new__(MarketService)
             service.runtime = runtime
+            service.unsupported_ticks = {str(n): 2_500 for n in range(300) if rng.random() < 0.1}
             allowed = {str(n) for n in range(300) if rng.random() < 0.5}
             expected = allowed & hub.consumer_subscription_ids(service)
             assert hub._consumer_allowed(service, allowed) == expected

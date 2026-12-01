@@ -6,6 +6,7 @@ single-owner Safe are supported; no account abstraction or manual positions are 
 
 import asyncio
 import json
+import os
 import re
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -14,6 +15,7 @@ from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from threading import Lock
+import httpx
 from web3 import Web3
 from web3.exceptions import ContractLogicError, TransactionNotFound, Web3RPCError
 
@@ -41,6 +43,7 @@ _ACCOUNT_LOCKS = {}
 _ACCOUNT_LOCKS_GUARD = Lock()
 RESOLUTION_CONCURRENCY = 4
 AVAILABILITY_EXTRA_MARKETS_PER_RUN = 16
+REDEMPTION_CONFIRMATIONS = 32
 
 
 class RedemptionCheckError(ValueError):
@@ -459,6 +462,26 @@ class PolygonWallet:
     def owned_balances(self, claim):
         return self.token_balances(claim["payouts"])
 
+    def verify_zero_payout(self, claim):
+        from .position_custody import PositionCustody
+        from .preflight import PublicRPC
+
+        self.preflight()
+        with httpx.Client(timeout=20, follow_redirects=False) as client:
+            rpc = PublicRPC(client, self.w3.provider.endpoint_uri)
+            proof = PositionCustody(rpc, self.funder, confirmations=REDEMPTION_CONFIRMATIONS)
+            try:
+                block = proof.verify_owned_loss(claim)
+            except ValueError as exc:
+                raise RedemptionCheckError(
+                    "尚未证明两个结果代币、链上零赔付与自有份额完全一致"
+                ) from exc
+        # A transfer since the confirmed proof must also block local credit.
+        latest = self.owned_balances(claim)
+        if latest != {tid: claim["rights"].get(tid, 0) for tid in claim["payouts"]}:
+            raise RedemptionCheckError("当前链上份额与已确认零回款权利不一致")
+        return block
+
     def token_balances(self, token_ids):
         """Read exact raw CTF balances freshly at one fixed Polygon block."""
         if isinstance(token_ids, (str, bytes)):
@@ -598,7 +621,7 @@ class PolygonWallet:
             receipt = self.w3.eth.get_transaction_receipt(claim["tx_hash"])
         except TransactionNotFound:
             return None
-        if self.w3.eth.block_number - receipt["blockNumber"] < 32:
+        if self.w3.eth.block_number - receipt["blockNumber"] < REDEMPTION_CONFIRMATIONS:
             return None
         if receipt["status"] != 1:
             return {"status": "FAILED", "amount": 0}
@@ -851,6 +874,12 @@ class RedemptionService:
         self.r = runtime
         self.market = market
         self.wallet = wallet
+        self.minimum_redeem = 0
+        if wallet is not None:
+            threshold = os.environ.get("PM_MIN_LIVE_REDEEM_MICROS", "50000")
+            if not re.fullmatch(r"[0-9]{1,18}", threshold):
+                raise ValueError("PM_MIN_LIVE_REDEEM_MICROS 必须为非负整数微单位")
+            self.minimum_redeem = int(threshold)
         self.busy = False
         self._query_generation = None
         self._query_health = {}
@@ -982,12 +1011,56 @@ class RedemptionService:
             claim.update(before)
             raise
 
+    def _small_receivable(self, claim):
+        amount = claim["amount"]
+        return 0 < amount < self.minimum_redeem or (
+            amount == 0 and claim["payouts"][claim["token_id"]] > 0
+        )
+
+    async def _confirm_local_loss(self, claim):
+        from .position_custody import unburned_rights
+
+        r = self.r
+        block = await _finish_rpc(asyncio.to_thread(self.wallet.verify_zero_payout, dict(claim)))
+        cycle = r.business["cycles"].get(claim["event_id"])
+        tid = claim["token_id"]
+        if (
+            claim["generation"] != r.store.generation
+            or cycle is None
+            or cycle["token_id"] != tid
+            or {tid: cycle["quantity"]} != claim["rights"]
+            or r.active_intents(claim["event_id"])
+        ):
+            raise RedemptionCheckError("零回款核对期间账本权利发生变化")
+        confirmed = dict(
+            claim,
+            state="CONFIRMED",
+            cash_included=True,
+            zero_payout_block=block,
+            unburned_rights=dict(claim["rights"]),
+            error=None,
+        )
+        unburned_rights(confirmed, credited_only=False)
+        self._save_claim(claim, confirmed)
+
     async def _advance_live(self, claim):
         r = self.r
         if claim["generation"] != r.store.generation or claim["state"] in {"CREDITED", "FAILED"}:
             return
         owner = ("CLAIM", claim["condition_id"])
-        if claim["state"] in {"IDENTIFIED", "RETRY"}:
+        if claim["state"] in {"IDENTIFIED", "RETRY", "DEFERRED_SMALL"}:
+            if self._small_receivable(claim):
+                if claim["state"] != "DEFERRED_SMALL":
+                    self._save_claim(claim, dict(claim, state="DEFERRED_SMALL", error=None))
+                return
+            if claim["amount"] == 0 and claim["neg_risk"] is False:
+                token = r.tokens[claim["token_id"]]
+                if token.neg_risk is not False or token.condition_id != claim["condition_id"]:
+                    raise RedemptionCheckError("零回款凭证与市场身份不一致")
+                if not token.augmented_neg_risk:
+                    await self._confirm_local_loss(claim)
+                    r.settlement_fill(claim)
+                    return
             if any(key != owner for key, _ in _pending_owners(r.store.db)):
                 return
 
@@ -1026,6 +1099,12 @@ class RedemptionService:
             # asset or amount checks correctly prevent ledger credit.
             self._save_claim(claim, updated, consumed=dict(claim))
         if claim["state"] == "CONFIRMED":
+            if "unburned_rights" in claim or "zero_payout_block" in claim:
+                from .position_custody import unburned_rights
+
+                unburned_rights(claim, credited_only=False)
+                r.settlement_fill(claim)
+                return
             # Refresh the actual venue cash balance first. The settlement native
             # event closes own inventory; it never invents spendable LIVE cash.
             await r.client._update_account_state()
@@ -1048,20 +1127,28 @@ class RedemptionService:
                 if r.tokens[cycle["token_id"]].condition_id not in r.business["claims"]
             ]
             self._watch_queries(owned, generation)
-            claims = asyncio.Queue()
+            claims = asyncio.PriorityQueue()
             queued = set()
 
             def enqueue_claims():
                 if r.store.generation != generation:
                     return
                 for key, claim in list(r.business["claims"].items()):
+                    if claim["state"] == "DEFERRED_SMALL" and self._small_receivable(claim):
+                        continue
                     if key not in queued and claim["state"] not in {"CREDITED", "FAILED"}:
                         queued.add(key)
-                        claims.put_nowait(claim)
+                        # Finish existing transfers and normal receivables ahead
+                        # of a backlog of zero-payout proofs. Keep FIFO within
+                        # each class, including newly resolved markets this round.
+                        priority = 0
+                        if r.mode == "LIVE" and claim["state"] not in {"SUBMITTED", "CONFIRMED"}:
+                            priority = 2 if claim.get("amount") == 0 else 1
+                        claims.put_nowait((priority, len(queued), claim))
 
             async def advance_claims():
                 while True:
-                    claim = await claims.get()
+                    _, _, claim = await claims.get()
                     if claim is None:
                         return
                     if r.store.generation != generation:
@@ -1172,7 +1259,7 @@ class RedemptionService:
             worker = asyncio.create_task(advance_claims())
             try:
                 await asyncio.gather(*queries)
-                claims.put_nowait(None)
+                claims.put_nowait((3, 0, None))
                 await worker
             finally:
                 for task in [*queries, worker]:

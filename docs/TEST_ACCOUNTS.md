@@ -19,6 +19,8 @@ TEST 只提供原来的 1 号账户，继续使用 `TEST/state.sqlite`。已有�
 
 TEST 与 LIVE 的自动执行后台互斥。两者使用各自账本。启用 LIVE 仍须暂停 TEST 并通过既有钱包和账户检查。
 
+已卖出且余量低于最小卖量的仓位在没有在途订单时单列为尾仓。剩余份额、成本和结算权利仍保留在原周期。只有小额首次买入、从未卖过的持仓仍按普通持仓展示。[持仓与估值](UI_REFRESH.md)
+
 ## API 兼容
 
 TEST 的 dashboard、preferences、start、pause、reset、trade-records、validation、performance 和 restore-background 仍接受 `account_id=1`，省略时默认 TEST 1。其它账户号返回参数错误。LIVE 接口仍使用独立账本，不接受 TEST 账户号。

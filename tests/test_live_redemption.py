@@ -1,6 +1,7 @@
 """Controlled LIVE redemption responses; no credentials, signing or RPC traffic."""
 
 import asyncio
+from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -14,6 +15,7 @@ from nautilus_trader.model.events import OrderFilled
 
 from pm_nautilus.live import LiveExecution
 from pm_nautilus.native import instrument_id
+from pm_nautilus.position_custody import ledger_wallet_positions, unburned_rights
 from pm_nautilus.redemption import PolygonWallet, RedemptionService, PUSD
 from pm_nautilus.strategy import Runtime
 from pm_nautilus.views import dashboard
@@ -36,9 +38,9 @@ def settlement_execution(runtime):
     runtime.client._submit_order = LiveExecution._submit_order.__get__(runtime.client)
 
 
-async def own_settled_position(runtime, payout=1_000_000):
+async def own_settled_position(runtime, payout=1_000_000, *, neg_risk=False):
     await fund(runtime)
-    t = token(runtime)
+    t = replace(token(runtime), neg_risk=neg_risk)
     runtime.add_tokens([t])
     runtime.book(t.token_id, [(90_000, 100_000_000)], [(100_000, 10_000_000)])
     oid = runtime.submit(t, "BUY", 10_000_000, 990_000, cash=1_000_000)
@@ -129,7 +131,7 @@ def test_live_wait_restart_and_idempotent_actual_credit(tmp_path, payout):
         path = tmp_path / "live.sqlite"
         wallet = ControlledWallet()
         async with controlled_runtime(path) as runtime:
-            t, claim = await own_settled_position(runtime, payout)
+            t, claim = await own_settled_position(runtime, payout, neg_risk=payout == 0)
             service = RedemptionService(runtime, None, wallet)
             service.identify(t, {t.token_id: payout, "2": 1_000_000 - payout})
             assert len(runtime.business["claims"]) == 1
@@ -318,6 +320,109 @@ def test_crash_after_local_settlement_intent_recovers_without_second_redemption(
             assert restored.cash() == 10_000_000
             assert wallet.prepare_count == 1
             assert wallet.receipt_count == 1
+
+    asyncio.run(run())
+
+
+def test_confirmed_standard_loss_recovers_local_fill_once_without_signing(tmp_path):
+    async def run():
+        path = tmp_path / "live.sqlite"
+        wallet = ControlledWallet()
+        wallet.verify_zero_payout = Mock(side_effect=TimeoutError)
+        runtime = Runtime(path, mode="LIVE", live_factory=factory)
+        t, claim = await own_settled_position(runtime, payout=0)
+        service = RedemptionService(runtime, None, wallet)
+        with pytest.raises(TimeoutError):
+            await service.advance(claim)
+        assert claim["state"] == "IDENTIFIED" and not wallet.prepare_count
+        wallet.verify_zero_payout.side_effect = None
+        wallet.verify_zero_payout.return_value = "0x103"
+        await service.advance(claim)
+        assert claim["state"] == "CONFIRMED"
+        assert unburned_rights(claim) == {}
+        assert ledger_wallet_positions(runtime.store.get("business")) == {t.token_id: 10_000_000}
+        assert claim["zero_payout_block"] == "0x103"
+        assert runtime.active_intents(t.event_id) and not settlement_fills(runtime)
+        runtime.native.execution.kill()
+        runtime.native.stop()
+        await flush()
+        runtime.store.close()
+        async with controlled_runtime(path) as restored:
+            await flush()
+            settlement_execution(restored)
+            service = RedemptionService(restored, None, wallet)
+            claim = restored.business["claims"][t.condition_id]
+            await service.run_once()
+            await flush()
+            await service.run_once()
+            assert not restored._test_queue_errors and restored.validate()["ok"]
+            assert len(settlement_fills(restored)) == 1
+            assert not restored.business["cycles"] and restored.cash() == 0
+            assert unburned_rights(claim) == {t.token_id: 10_000_000}
+            assert ledger_wallet_positions(restored.store.get("business")) == {
+                t.token_id: 10_000_000
+            }
+            restored.add_tokens([replace(t, token_id="2", direction="NO")])
+            restored.client.wallet = SimpleNamespace(
+                token_balances=Mock(return_value={"1": 10_000_000, "2": 0})
+            )
+            restored.client._check_open_orders = AsyncMock(return_value=True)
+            assert await restored.client._check_buy_account(t)
+            restored.client.wallet.token_balances.return_value["2"] = 1
+            assert not await restored.client._check_buy_account(t)
+            assert restored.business["realized"] == -1_000_000
+            assert wallet.verify_zero_payout.call_count == 2
+            assert (wallet.prepare_count, wallet.receipt_count, wallet.broadcasts) == (0, 0, [])
+
+    asyncio.run(run())
+
+
+def test_already_submitted_standard_loss_uses_original_transaction(tmp_path):
+    async def run():
+        path = tmp_path / "live.sqlite"
+        wallet = ControlledWallet()
+        wallet.verify_zero_payout = Mock(side_effect=AssertionError("old transaction exists"))
+        async with controlled_runtime(path) as runtime:
+            t, claim = await own_settled_position(runtime, payout=0)
+            service = RedemptionService(runtime, None, wallet)
+            prepared = wallet.prepare(claim)
+            service._save_claim(claim, dict(claim, **prepared, state="SUBMITTED"))
+        async with controlled_runtime(path) as restored:
+            claim = restored.business["claims"][t.condition_id]
+            await RedemptionService(restored, None, wallet).advance(claim)
+            assert wallet.broadcasts == [
+                (prepared["raw_tx"], prepared["tx_hash"], prepared["nonce"])
+            ]
+            assert wallet.prepare_count == 1 and claim["state"] == "SUBMITTED"
+            wallet.verify_zero_payout.assert_not_called()
+
+    asyncio.run(run())
+
+
+def test_small_receivable_keeps_rights_and_is_retried_at_lower_threshold(tmp_path, monkeypatch):
+    async def run():
+        path = tmp_path / "live.sqlite"
+        wallet = ControlledWallet()
+        async with controlled_runtime(path) as runtime:
+            t, claim = await own_settled_position(runtime)
+            # Small claims carry their original positive direction and complete rights.
+            # Use the real service with a controlled low redemption floor on restart.
+            monkeypatch.setenv("PM_MIN_LIVE_REDEEM_MICROS", str(claim["amount"] + 1))
+            service = RedemptionService(runtime, None, wallet)
+            await service.advance(claim)
+            await service.run_once()
+            assert claim["state"] == "DEFERRED_SMALL"
+            assert_rights_preserved(runtime, t, claim)
+            assert not wallet.prepare_count and not settlement_fills(runtime)
+            # 50/50 settlement can also round below a single cash micro-unit.
+            assert service._small_receivable(
+                {"amount": 0, "token_id": "1", "payouts": {"1": 500_000, "2": 500_000}}
+            )
+        monkeypatch.setenv("PM_MIN_LIVE_REDEEM_MICROS", str(claim["amount"]))
+        async with controlled_runtime(path) as restored:
+            await RedemptionService(restored, None, wallet).run_once()
+            persisted = restored.business["claims"][t.condition_id]
+            assert persisted["state"] == "SUBMITTED" and wallet.prepare_count == 1
 
     asyncio.run(run())
 

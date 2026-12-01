@@ -95,10 +95,23 @@ def test_live_credentials_reject_bad_key_and_rpc_without_echo(tmp_path, monkeypa
         assert marker not in str(exc.value)
 
 
+def winning_claim(store):
+    return {
+        "generation": store.generation,
+        "state": "IDENTIFIED",
+        "condition_id": "claim",
+        "token_id": "1",
+        "rights": {"1": 1_000_000},
+        "payouts": {"1": 1_000_000, "2": 0},
+        "amount": 1_000_000,
+        "neg_risk": False,
+    }
+
+
 def test_redemption_external_value_error_cannot_enter_persisted_state(tmp_path):
     marker = "SECRET_MARKER_DO_NOT_EXPOSE"
     store = Store(tmp_path / "LIVE.sqlite", "LIVE")
-    claim = {"generation": store.generation, "state": "IDENTIFIED", "condition_id": "claim"}
+    claim = winning_claim(store)
     business = store.get("business")
     business["claims"]["claim"] = claim
     store.put("business", business)
@@ -118,7 +131,7 @@ def test_redemption_external_value_error_cannot_enter_persisted_state(tmp_path):
 
 def test_redemption_application_check_keeps_its_static_guidance(tmp_path):
     store = Store(tmp_path / "LIVE.sqlite", "LIVE")
-    claim = {"generation": store.generation, "state": "IDENTIFIED", "condition_id": "claim"}
+    claim = winning_claim(store)
     business = store.get("business")
     business["claims"]["claim"] = claim
     store.put("business", business)

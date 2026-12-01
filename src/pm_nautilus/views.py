@@ -8,6 +8,7 @@ from collections import deque
 from itertools import chain, islice
 from nautilus_trader.model.enums import OrderSide
 from .config import SCALE, units, micros
+from .order_terms import sell_minimum
 from .rules import StopLoss, cost
 from .store import observed_book_reader
 
@@ -79,6 +80,9 @@ def portfolio_view(r, position_limit=None):
     positions = []
     valued_rows = []
     unvalued_rows = []
+    residual_rows = []
+    residual_count = residual_cost = 0
+    pending_events = None
     values = []
     costs = 0
     known_costs = 0
@@ -119,21 +123,31 @@ def portfolio_view(r, position_limit=None):
             unpriced_costs += c["cost"]
         else:
             known_costs += c["cost"]
-        # Partition the complete owned universe before limiting the visible page.
-        # Both partitions preserve their existing cycle order. A ready empty book
-        # is a known zero value and remains with the normally priced positions.
+        # Classify only for display. A small first fill can still accumulate,
+        # and an unfinished order can still change the remaining rights.
+        residual = False
+        if c["sold"] and c["quantity"] < sell_minimum(t.min_size):
+            if pending_events is None:
+                pending_events = {i["event_id"] for i in r.store.intents(active_only=True).values()}
+            residual = eid not in pending_events
+        if residual:
+            residual_count += 1
+            residual_cost += c["cost"]
         if position_limit != 0:
             rows = unvalued_rows if value is None else valued_rows
-            rows.append((eid, c, t, value, sellable))
+            if residual:
+                rows = residual_rows
+            rows.append((eid, c, t, value, sellable, residual))
         values.append(value)
         costs += c["cost"]
-    rows = chain(valued_rows, unvalued_rows)
+    rows = chain(valued_rows, unvalued_rows, residual_rows)
     visible = rows if position_limit is None else islice(rows, max(0, position_limit))
-    for eid, c, t, value, sellable in visible:
+    for eid, c, t, value, sellable, residual in visible:
         v = token_view(r, t)
         stop = StopLoss(**c["stop"])
         targets = sorted(targets_by_event.get(eid, ()))
         v.update(
+            belowSellMinimumAfterExit=residual,
             quantity=units(c["quantity"]),
             averageBuyPrice=units(c["cost"] * SCALE // c["quantity"]),
             remainingCost=units(c["cost"]),
@@ -176,6 +190,8 @@ def portfolio_view(r, position_limit=None):
     known_unrealized = known_value - known_costs + claim_value - claim_cost
     held_cash = r.held_cash()
     portfolio = {
+        "residualCount": residual_count,
+        "residualCost": units(residual_cost),
         "totalFunds": units(total),
         "realizedPnl": units(r.business["realized"]),
         "unrealizedPnl": units(
@@ -368,7 +384,7 @@ def dashboard(
             {
                 k: v
                 for k, v in c.items()
-                if k in {"condition_id", "state", "amount", "error", "tx_hash"}
+                if k in {"condition_id", "state", "amount", "error", "tx_hash", "zero_payout_block"}
             }
             for c in r.business["claims"].values()
         ],

@@ -1030,6 +1030,10 @@ class Runtime:
         if (kind != "SETTLEMENT" or side != "SELL") and not self.market_can_trade(t.token_id):
             return None
         cycle_key = self.cycle_id(t)
+        if self.mode == "LIVE" and (kind != "SETTLEMENT" or side != "SELL"):
+            defer = getattr(self.client, "defer_until_reconciled", None)
+            if defer is not None and defer(cycle_key):
+                return None
         if side == "BUY" and self._cycle_scope_conflicts(t, cycle_key):
             return None
         terms = None

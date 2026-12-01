@@ -25,6 +25,7 @@ from .capture_web import capture_router
 from .test_market import TestMarketHub as PublicMarketHub
 from .test_market import create_market_service as MarketService
 from .redemption import RedemptionService
+from .position_custody import ledger_wallet_positions
 from .store import Store
 from .test_runtime import create_runtime as Runtime
 from .test_construction import close_test_runtime, release_test_runtime
@@ -930,16 +931,7 @@ def create_app(data_dir=None, public_data=True, test_clock=None):
 
     def owned_positions():
         store = cold.get("LIVE") or runtimes["LIVE"].store
-        positions = {}
-        for cycle in store.get("business")["cycles"].values():
-            quantity = cycle["quantity"]
-            if type(quantity) is not int or quantity < 0:
-                raise ValueError("LIVE 持仓账本无效")
-            token_id = cycle["token_id"]
-            # Closed cycles remain program identities. A remaining balance in
-            # one must still be reconciled, including a resolved losing token.
-            positions[token_id] = positions.get(token_id, 0) + quantity
-        return positions
+        return ledger_wallet_positions(store.get("business"))
 
     def saved_approval_diagnostic(metadata):
         return _saved_approval_diagnostic(root, metadata)

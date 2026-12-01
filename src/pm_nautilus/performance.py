@@ -98,31 +98,40 @@ class PerformanceSampler:
         row_id, session, at_ms, pnl, total = row
         valid = pnl is not None and total is not None
         previous = self._curve_last_raw
-        broken = previous is not None and (
-            not previous[2]
-            or not valid
-            or session != previous[0]
-            or at_ms <= previous[1]
-            or at_ms - previous[1] > 90_000
+        clock_gap = previous is not None and (
+            session != previous[0] or not 0 < at_ms - previous[1] <= 90_000
         )
         for mode, interval in (("H", HOUR_MS), ("D", DAY_MS)):
             bucket = at_ms // interval
             series = self._curve_series[mode]
-            point = {
-                "session": session,
-                "at": at_ms,
-                "pnl": units(pnl),
-                "total": units(total),
-                "bucket": bucket,
-                "breakBefore": broken,
-            }
-            if series and series[-1]["bucket"] == bucket:
-                point["breakBefore"] = series[-1]["breakBefore"] or broken
-                series[-1] = point
-            else:
-                series.append(point)
+            if not series or series[-1]["bucket"] != bucket:
+                breaks_boundary = previous is not None and (
+                    clock_gap or not previous[2] or not valid
+                )
+                series.append(
+                    {
+                        "session": session,
+                        "at": at_ms,
+                        "pnl": None,
+                        "total": None,
+                        "bucket": bucket,
+                        "breakBefore": breaks_boundary,
+                        "incomplete": False,
+                        "sampledFrom": at_ms,
+                        "sampledThrough": at_ms,
+                    }
+                )
                 if len(series) > MAX_CURVE_POINTS:
                     del series[0]
+            point = series[-1]
+            point["sampledThrough"] = at_ms
+            point["incomplete"] |= not valid or clock_gap
+            if valid:
+                # A restart or clock reversal separates the representative points.
+                # A missing minute inside this bucket only reduces its coverage.
+                if point["session"] != session or (previous and at_ms <= previous[1]):
+                    point["breakBefore"] = True
+                point.update(session=session, at=at_ms, pnl=units(pnl), total=units(total))
         self._curve_last_raw = (session, at_ms, valid)
         self._curve_last_id = row_id
 

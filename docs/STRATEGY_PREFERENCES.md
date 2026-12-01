@@ -1,6 +1,6 @@
 # 可选策略与账本分析
 
-在网页的策略设置中，四项新设置都默认关闭。已有账本以及旧版偏好文件缺少这些字段时，读取为关闭。账户只保存开启的新增项。偏好导出会列出全部设置，导入接受旧版 15 项或含新增项的文件。TEST 的每个账户与 LIVE 分别保存各自的选择。
+在网页的策略设置中，四项新设置都默认关闭。已有账本以及旧版偏好文件缺少这些字段时，读取为关闭。账户只保存开启的新增项。偏好导出会列出全部设置，导入接受旧版 15 项或含新增项的文件。TEST 1 与 LIVE 分别保存各自的选择。
 
 | 设置 | 开启后的行为 |
 | --- | --- |
@@ -19,6 +19,8 @@
 
 ## 买入下限与部分成交
 
+首次买入和同一轮另发补买单时，都检查当时的买一价与卖一价之比。例如设置为 50%，买一至少要达到卖一的一半。关闭「买入只吃最优卖档」时，同一买单可以在预算和限价内扫后续卖档。后续档位不逐档重算这个比例。各笔实际成交按自己的买价计算目标卖价，执行卖出时接受更优买盘。
+
 TEST 和 LIVE 都以扣除预计费用后可签名的买单金额检查 1U 下限，市场的最小订单份额另行检查。盘口深度不足时，买单可以只成交一部分，开启或关闭「只吃最优卖档」都如此。LIVE 使用 FAK，立即撮合可成交的数量并取消未成交部分。 [Polymarket 市价订单](https://docs.polymarket.com/trading/place-orders#place-a-market-order)
 
 例如买单金额已达到 1U，但限价内只成交 9 份，每份 1¢，实际成交本金是 0.09U，费用按该市场的费率另计。持仓中的「剩余成本」是当前还持有份额分摊的含费买入成本。即使从未卖出，部分成交也可能让这一数字小于 1U。
@@ -29,16 +31,16 @@ TEST 和 LIVE 都以扣除预计费用后可签名的买单金额检查 1U 下�
 
 ## 分组报告
 
-在安装了本项目锁定依赖的环境里，指定单个账户的 SQLite 账本。下面的命令以 TEST 2 为例。
+在安装了本项目锁定依赖的环境里，指定单个账户的 SQLite 账本。下面的命令以 TEST 1 为例。
 
 ```sh
-uv run --frozen python scripts/cohort_report.py runtime/server/TEST/accounts/2/state.sqlite
+uv run --frozen python scripts/cohort_report.py runtime/server/TEST/state.sqlite
 ```
 
 在按部署手册安装的 Docker 服务器上，可在运行中的容器内生成同一个账户的报告。
 
 ```sh
-sudo sh -c 'cd /opt/pm-nautilus && docker compose exec -T app .venv/bin/python - /data/TEST/accounts/2/state.sqlite < scripts/cohort_report.py'
+sudo sh -c 'cd /opt/pm-nautilus && docker compose exec -T app .venv/bin/python - /data/TEST/state.sqlite < scripts/cohort_report.py'
 ```
 
 输出为 JSON，按买入实际成交价所在的整分区间、UTC ISO 周和账本保留的类别组合分组。例如 1¢ 桶包括 1.0¢ 至低于 2.0¢ 的成交。多标签保留为一个组合，各组之间不会重复计量。

@@ -12,7 +12,15 @@
 4. **可交易市场范围。** TEST 与 LIVE 都会跳过采用本程序尚未支持的合约、签名和赎回路径的 Polymarket Protocol V2 市场（Gamma `version: "v2"` 或带 `positionIds`），以及当前锁定 SDK 1.0.1 不支持的 0.005、0.0025 价格档位。
 5. **SDK。** 官方已标注 `py-clob-client-v2` 弃用，建议迁移到统一 SDK。程序当前仍使用锁定的客户端，启用 LIVE 前应核对当时的接口兼容性。 [官方 SDK 仓库](https://github.com/Polymarket/py-clob-client-v2)
 6. **钱包。** 专用于本程序，不在 Polymarket 网页或其他工具手动交易；在 Polymarket 设置 → Trading 中**关闭 “Auto redeem your wins”**，否则官方自动赎回会与本程序赎回冲突，程序会因份额不符而停下等待人工核对。资金地址需持有 pUSD（USDC.e 需先通过官方 Onramp 或网页换成 pUSD），签名地址需持有少量 POL 支付链上手续费。
-7. **TEST 与 LIVE 的成交差异。** TEST 按模拟时看到的盘口成交。LIVE 下单前还要签名、核对链上状态和账户，交易所也可能按市场配置延迟撮合。期间盘口会变化，实盘可能少成交或零成交。TEST 在确认结算后记账，LIVE 需要链上赎回并支付 POL 手续费。两种后台互斥，先跑 TEST，再在通过实盘准备检查后按相同参数核对小额 LIVE 成交和回款。 [Polymarket 下单与撮合](https://docs.polymarket.com/trading/place-orders#place-a-market-order)
+7. **TEST 与 LIVE 的成交差异。** TEST 按模拟时看到的盘口成交。LIVE 下单前还要签名、核对链上状态和账户，交易所也可能按市场配置延迟撮合。期间盘口会变化，实盘可能少成交或零成交。TEST 在确认结算后记账，LIVE 对需要广播的赎回支付 POL 手续费，普通市场已证明归零的自有份额可本地核销。两种后台互斥，先跑 TEST，再在通过实盘准备检查后按相同参数核对小额 LIVE 成交和回款。 [Polymarket 下单与撮合](https://docs.polymarket.com/trading/place-orders#place-a-market-order)
+
+### 结算费用与微额应收
+
+普通二元市场中，程序在距离链头至少 32 个区块的同一高度核实两个结果代币的派生身份、原始赔付和钱包份额，并再次核对最新余额。只有持有方向的链上赔付分子严格为零、另一方向余额为零且账本数量一致，才本地核销。未销毁的份额继续按凭证参与钱包对账。普通与增强型负风险市场沿用原链上赎回流程。已有已提交交易继续按原交易哈希和 nonce 核对。
+
+未签名的正回款低于 `PM_MIN_LIVE_REDEEM_MICROS` 时继续列为应收。单位为微 pUSD，默认 50000（0.05U）。降低该值并按新配置运行后，到达门槛的应收款会继续赎回。设为 0 可放行全部至少 1 微 pUSD 的正回款。正赔付但金额向下取整不足 1 微 pUSD 的份额继续保留权利记录。
+
+若钱包或订单的只读核对暂时中断，程序等待重新取得完整结果，期间阻止新的订单提交。原为 RUNNING 的账户在完整核对成功后可继续。手动暂停、账户归属或余额异常、无法确定已送出的订单结果，仍须按原保护流程核对。[执行与恢复](EXECUTION_RESILIENCE.md)
 
 ## 钱包和账户核对
 

@@ -17,7 +17,9 @@ def test_observed_pnl_unknown_books_no_bid_and_restart(tmp_path):
     assert sampler.view()["points"][-1]["pnl"] == "-0.25"
     r.disconnect(["1"])
     sampler.sample(61000)
-    assert sampler.view()["points"][-1]["pnl"] is None
+    point = sampler.view()["points"][-1]
+    assert (point["at"], point["pnl"], point["sampledThrough"]) == (1000, "-0.25", 61_000)
+    assert point["incomplete"]
     r.book("1", [], [(20000, 50_000_000)])
     sampler.sample(121000)
     assert sampler.view()["points"][-1]["pnl"] == "-1"
@@ -29,7 +31,9 @@ def test_observed_pnl_unknown_books_no_bid_and_restart(tmp_path):
     assert sampler.session != session
     assert len(sampler.view()["points"]) == 1
     sampler.sample(181000)
-    assert sampler.view()["points"][-1]["pnl"] is None
+    point = sampler.view()["points"][-1]
+    assert (point["at"], point["pnl"], point["sampledThrough"]) == (121_000, "-1", 181_000)
+    assert point["session"] == session
     assert r.validate()["ok"]
     r.close()
 
@@ -56,8 +60,8 @@ def test_hourly_daily_history_and_discontinuities(tmp_path):
     assert view["points"] == hourly
     assert [p["bucket"] for p in hourly] == [0, 1, 48, 840]
     assert [p["pnl"] for p in daily] == ["2", "3", "4"]
-    assert hourly[1]["breakBefore"] is True
-    assert daily[0]["breakBefore"] is True
+    assert hourly[1]["incomplete"] and not hourly[1]["breakBefore"]
+    assert daily[0]["incomplete"] and not daily[0]["breakBefore"]
     assert daily[1]["breakBefore"] is True
     assert daily[-1]["session"] == "second"
 
@@ -68,6 +72,32 @@ def test_hourly_daily_history_and_discontinuities(tmp_path):
     refreshed = sampler.view()["series"]["D"]
     assert [p["pnl"] for p in refreshed] == ["2", "3", "4", "5"]
     r.close()
+
+
+def test_whole_unvalued_bucket_and_restart_keep_real_gaps(tmp_path):
+    runtime, _, _ = setup(tmp_path)
+    sampler = PerformanceSampler(runtime)
+    rows = [
+        ("before", 59, 8),
+        ("before", 60, None),
+        ("before", 119, None),
+        ("before", 120, 3),
+        ("before", 179, 4),
+        ("before", 180, 5),
+        ("after", 181, 6),
+    ]
+    runtime.store.db.executemany(
+        "INSERT INTO equity_samples(generation,session,at_ms,pnl,total) VALUES(?,?,?,?,?)",
+        [(runtime.store.generation, session, minute * 60_000, v, v) for session, minute, v in rows],
+    )
+    first, missing, recovered, restarted = sampler.view()["points"]
+    assert first["at"] == 59 * 60_000 and first["pnl"] is not None
+    assert missing["pnl"] is None and missing["total"] is None
+    assert (missing["sampledFrom"], missing["sampledThrough"]) == (60 * 60_000, 119 * 60_000)
+    assert recovered["breakBefore"] and restarted["breakBefore"]
+    assert restarted["at"] == 181 * 60_000 and restarted["session"] == "after"
+    assert PerformanceSampler(runtime, read_only=True).view() == sampler.view()
+    runtime.close()
 
 
 def test_performance_mode_generation_reset_and_read_only_get(tmp_path, monkeypatch):

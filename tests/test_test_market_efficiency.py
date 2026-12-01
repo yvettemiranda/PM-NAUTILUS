@@ -206,16 +206,15 @@ def test_every_uncertain_control_change_uses_original_plan(tmp_path, monkeypatch
             if change == "metadata":
                 runtimes[0].tokens["1"] = replace(token, event_title="different metadata")
             elif change == "tick":
-                with pytest.raises(ConnectionError):
-                    hub.message(
-                        dict(
-                            event_type="tick_size_change",
-                            asset_id="1",
-                            market=token.condition_id,
-                            new_tick_size="0.01",
-                        ),
-                        {"1"},
-                    )
+                hub.message(
+                    dict(
+                        event_type="tick_size_change",
+                        asset_id="1",
+                        market=token.condition_id,
+                        new_tick_size="0.01",
+                    ),
+                    {"1"},
+                )
             elif change == "preferences":
                 runtimes[0].update_preferences({"orderAmount": "2"})
             elif change == "availability":

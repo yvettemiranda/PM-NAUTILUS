@@ -4,11 +4,21 @@
 
 从 `main` 获取单账户 TEST 和历史盘口回测。TEST 沿用原 1 号账本，2–10 号账本保留原路径。Docker Compose 默认录制运行中的 TEST 1 公开行情，支持下载后在本地更换参数并回放最高 5¢ 的买入策略。回测的网页任务使用独立账本。本地工具另支持与同期 TEST 1 的期初、期末备份对照。见 [录制与导出](docs/BACKTEST.md#test-1-持续录制) 及 [部署](docs/DEPLOY.md)。
 
-十账户改造前基准 [`4de107a`](https://github.com/yvettemiranda/PM-NAUTILUS/commit/4de107a4dc1a4abaaf08b330eb00803391268e2a) 可从 `main` 历史追溯。以下按应用版本记录历史验收。
+十账户改造前基准 [`4de107a`](https://github.com/yvettemiranda/PM-NAUTILUS/commit/4de107a4dc1a4abaaf08b330eb00803391268e2a) 可从 `main` 历史追溯。
+
+## 2026-12-01 本地发布准备
+
+本批修改基于文档提交 `ad964f1` 完成本地验证，发布镜像 SHA、双架构 CI 和服务器验收待记录。11 月 23 日核实的服务器应用版本为 `519d6af`。[本批验证](docs/VALIDATION.md#2026-12-01-本地发布验证)
+
+- 收益曲线按小时或日显示最后一次完整估值，标明缺测。卖出过、剩余份额低于该市场最小可卖量且没有在途订单的仓位单列显示。份额、成本和结算仍按原周期核算。[界面说明](docs/UI_REFRESH.md)
+- 单个标的变更价格步长时局部刷新盘口。不支持的步长触发隔离，有持仓或在途订单时暂停对应账户。LIVE 只读查询暂时中断会阻止新订单提交，恢复后须重新核对账本、资产和在途状态。买卖盘比例仍用于每一笔新买单的买一与卖一，包括补买单。同笔扫单的后续价格由该订单的执行限价约束。[执行保护](docs/EXECUTION_RESILIENCE.md) · [买单规则](docs/STRATEGY_PREFERENCES.md#买入下限与部分成交)
+- 普通二元市场的 LIVE 输单经链上严格确权可本地核销，钱包仍持有的归零份额继续对账。负风险市场沿用链上赎回。正回款低于 0.05U 时默认列为应收，门槛可通过 `PM_MIN_LIVE_REDEEM_MICROS` 调整。[结算费用与微额应收](docs/LIVE_READINESS.md#结算费用与微额应收)
+
+截至北京时间 11 月 23 日 08:44，仅 TEST 1 运行，LIVE 关闭，钱包未配置。当次检查发现 4 GiB 录制配额已满，最后写入为 11 月 20 日 01:50，之后至核查时存在缺口。后续核实录制是否恢复。若处理存储，先导出封存分段并比对本地和服务器 SHA-256，按用户授权释放已验证分段，再确认新数据写入，回测标明缺口。
 
 ## 2026-11-14 TEST 1 行情录制
 
-当前应用镜像为 `519d6af5ad0f7cf0231ae012806f335fd68a9527`。AMD64、ARM64 宿主与 Docker 验证均通过。本地 macOS 通过 1,610 项 Python（跳过 28 项 Linux 专属测试）、112 项 Node 与 Ruff 检查。[GitHub CI](https://github.com/yvettemiranda/PM-NAUTILUS/actions/runs/43571680338)
+该次验收的应用镜像为 `519d6af5ad0f7cf0231ae012806f335fd68a9527`。AMD64、ARM64 宿主与 Docker 验证均通过。本地 macOS 通过 1,610 项 Python（跳过 28 项 Linux 专属测试）、112 项 Node 与 Ruff 检查。[GitHub CI](https://github.com/yvettemiranda/PM-NAUTILUS/actions/runs/43571680338)
 
 首版 `e94a82d` 于北京时间 15:25 开始录制。压缩版升级前 TEST 1 为 RUNNING、128 个持仓。此次停机备份为 `/var/lib/pm-nautilus-deploy/20261114T074346Z-519d6af`，部署日志为 `/var/log/pm-nautilus-deploy-519d6af.log`。首版部署备份 `/var/lib/pm-nautilus-deploy/20261114T072401Z-e94a82d` 和更早的恢复备份均保留。
 

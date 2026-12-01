@@ -218,7 +218,6 @@ const quantityFormatter = new Intl.NumberFormat("zh-CN", {minimumFractionDigits:
 const countFormatter = new Intl.NumberFormat("zh-CN");
 const clockFormatter = new Intl.DateTimeFormat("zh-CN", {hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false});
 const dateFormatter = new Intl.DateTimeFormat("zh-CN", {month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false});
-const utcDayFormatter = new Intl.DateTimeFormat("zh-CN", {timeZone: "UTC", month: "2-digit", day: "2-digit"});
 
 function formatQuantity(value) {
   if (value === null || value === undefined || value === "") return "—";
@@ -295,7 +294,8 @@ function progressMarkup(progressPercent, label = "市场进度") {
 
 function currentPositions(positions = []) {
   return positions.filter((position) => Number(position.quantity) > 0)
-    .sort((a, b) => Number(positionUnpriced(a)) - Number(positionUnpriced(b)));
+    .sort((a, b) => Number(Boolean(a.belowSellMinimumAfterExit)) - Number(Boolean(b.belowSellMinimumAfterExit)) ||
+      Number(positionUnpriced(a)) - Number(positionUnpriced(b)));
 }
 
 function positionUnpriced(position) {
@@ -345,7 +345,7 @@ function renderPortfolio(portfolio, positions = []) {
   const unvalued = portfolio?.unvaluedPositionCount ?? 0;
   const failed = portfolio?.failedRedemptionCount ?? 0;
   $("#net-pnl-label").textContent = "累计盈亏估算";
-  $("#position-value-label").textContent = unvalued ? "持仓估算（含暂计成本）" : "当前买盘可卖估值";
+  $("#position-value-label").textContent = unvalued ? "持仓估算（含暂计成本）" : portfolio?.residualCount ? "持仓盘口估值（含尾仓）" : "当前买盘可卖估值";
   $("#unpriced-position-cost-item").hidden = !portfolio || !unvalued;
   $("#known-position-value-item").hidden = !portfolio || !unvalued;
   const valuationNote = $("#valuation-note");
@@ -355,7 +355,7 @@ function renderPortfolio(portfolio, positions = []) {
     ? `${formatCount(unvalued)} 笔暂无报价，资产暂按剩余成本 ${formatMoney(portfolio.unpricedPositionCost)} 计入，浮盈亏暂记 0；${quoteNext}`
     : `${formatCount(unvalued)} 笔持仓暂无报价，浮盈亏暂记 0，${quoteNext}`);
   if (failed) notes.push(`另有 ${formatCount(failed)} 笔赎回处置待核查，浮盈亏暂记 0；${formatMoney(portfolio.failedRedemptionCostFallback)} 成本暂计${portfolio.failedRedemptionCashIncludedCount ? `，${formatCount(portfolio.failedRedemptionCashIncludedCount)} 笔已计现金的部分不重复计入` : ""}。`);
-  if (notes.length) notes.push("曲线显示历史记录。");
+  if (notes.length) notes.push("曲线显示历史记录，只使用有完整估值的样本。");
   valuationNote.hidden = !portfolio || !notes.length;
   valuationNote.textContent = [
     unvalued ? `${formatCount(unvalued)} 笔暂无报价 · 成本暂计${portfolio && "unpricedPositionCost" in portfolio ? ` ${formatMoney(portfolio.unpricedPositionCost)}` : ""} · 浮盈亏暂记 0` : "",
@@ -489,13 +489,23 @@ function refreshWalletDependentViews() {
   renderRunControls();
 }
 
+function redemptionStatus(claim) {
+  if (claim.state === "DEFERRED_SMALL") {
+    const amount = claim.amount > 0 ? `${Number(claim.amount) / 1_000_000}U` : "低于 0.000001U";
+    return `小额应收 ${amount}，暂缓赎回`;
+  }
+  if (claim.zero_payout_block && claim.state === "CREDITED") return "零回款已核销";
+  if (claim.zero_payout_block && claim.state === "CONFIRMED") return "零回款已确认，等待核销";
+  return claim.state;
+}
+
 function renderCashNote() {
   const account = liveAccountVisible() ? ui.dashboard?.portfolio : null;
   $("#cash-note").textContent = account
     ? `可用 ${formatMoney(account.availableCash)} · 待成交订单占用 ${formatMoney(account.reservedCash)} · 待赎回 ${formatMoney(account.pendingRedemption)}${Number(account.failedRedemption) > 0 ? ` · 失败赎回待核对 ${formatMoney(account.failedRedemption)}` : ""}`
     : "账户未核对";
   $("#redemption-status").textContent = account
-    ? (ui.dashboard?.redemptions || []).map(c => `${c.condition_id.slice(0, 10)}… ${c.state}${c.error ? `：${c.error}` : ""}`).join(" · ")
+    ? (ui.dashboard?.redemptions || []).map(c => `${c.condition_id.slice(0, 10)}… ${redemptionStatus(c)}${c.error ? `：${c.error}` : ""}`).join(" · ")
     : "";
   $("#redemption-status").hidden = !$("#redemption-status").textContent;
 }
@@ -837,7 +847,9 @@ function renderPositions(positions = []) {
     : current.slice(0, POSITION_PREVIEW_LIMIT);
   $("#tab-position-count").textContent = formatCount(totalCount);
   const unvaluedCount = ui.dashboard?.unvaluedPositionCount ?? ui.dashboard?.portfolio?.unvaluedPositionCount ?? 0;
-  $("#position-count").textContent = `${formatCount(totalCount)}单${unvaluedCount ? ` · ${formatCount(unvaluedCount)}笔暂无报价` : ""}`;
+  const residualCount = ui.dashboard?.portfolio?.residualCount ?? 0;
+  const residualNote = residualCount ? ` · 尾仓 ${formatCount(residualCount)} 笔，剩余成本 ${ui.dashboard.portfolio.residualCost}U` : "";
+  $("#position-count").textContent = `${formatCount(totalCount)}单${unvaluedCount ? ` · ${formatCount(unvaluedCount)}笔暂无报价` : ""}${residualNote}`;
   const controls = $("#position-list-controls");
   const toggle = $("#toggle-positions");
   controls.hidden = totalCount <= POSITION_PREVIEW_LIMIT;
@@ -852,7 +864,9 @@ function renderPositions(positions = []) {
   const strategyOpenIds = new Set([...$("#positions").querySelectorAll("details[data-token]")].filter(row => row.querySelector(".strategy-detail")?.open).map(row => row.dataset.token));
   const positionMarkup = visible.length
     ? visible
-        .map((position) => {
+        .map((position, index) => {
+          const residual = position.belowSellMinimumAfterExit;
+          const groupTitle = residual && !visible[index - 1]?.belowSellMinimumAfterExit ? '<h3 class="position-title">已卖出后的尾仓</h3>' : "";
           const progress = Number(position.progressPercent);
           const progressText = Number.isFinite(progress) ? `${progress.toFixed(1)}%` : "待更新";
           const targets = Array.isArray(position.targetSellPrices)
@@ -887,13 +901,13 @@ function renderPositions(positions = []) {
           const marketLink = position.marketUrl ? `<a class="detail-market-link" href="${escapeHtml(position.marketUrl)}" target="_blank" rel="noreferrer">查看市场 ↗</a>` : "";
           const activeExit = ["STOP_ARMED", "STOP_EXITING", "LEGACY_CONFLICT"].includes(position.cycleStatus)
             ? `<span class="position-action-state">${escapeHtml(cycleStatus)}</span>` : "";
-          return `<details class="position-row${unpriced ? " is-unpriced" : ""}" data-token="${escapeHtml(position.tokenId)}" ${openIds.has(position.tokenId) ? "open" : ""}>
-            <summary class="position-summary"><div class="market-copy"><span class="position-title">${escapeHtml(position.marketQuestion || position.eventTitle)}</span><span class="position-sub"><span class="direction-label">${escapeHtml(position.direction)}</span><span>均价 ${formatCents(position.averageBuyPrice)}</span>${activeExit}</span></div><div class="position-price"><span class="price-caption">可卖价</span><strong>${currentSellPrice}</strong></div></summary>
+          return `${groupTitle}<details class="position-row${unpriced ? " is-unpriced" : ""}" data-token="${escapeHtml(position.tokenId)}" ${openIds.has(position.tokenId) ? "open" : ""}>
+            <summary class="position-summary"><div class="market-copy"><span class="position-title">${escapeHtml(position.marketQuestion || position.eventTitle)}</span><span class="position-sub"><span class="direction-label">${escapeHtml(position.direction)}</span><span>均价 ${formatCents(position.averageBuyPrice)}</span>${activeExit}</span></div><div class="position-price"><span class="price-caption">${residual ? "剩余份额" : "可卖价"}</span><strong>${residual ? escapeHtml(position.quantity) : currentSellPrice}</strong></div></summary>
             <div class="position-detail">
               ${unavailableNote}
-              <div class="position-metrics cycle-summary"><span>持仓数量 <strong>${formatQuantity(position.quantity)}</strong></span><span>剩余成本 <strong>${formatMoney(position.remainingCost)}</strong></span><span>浮盈亏 <strong data-tone="${positionPnlTone}">${positionPnl}</strong></span><span>目标卖价 <strong>${targetLabel}</strong></span></div>
+              <div class="position-metrics cycle-summary"><span>持仓数量 <strong>${residual ? escapeHtml(position.quantity) : formatQuantity(position.quantity)}</strong></span><span>剩余成本 <strong>${residual ? `${escapeHtml(position.remainingCost)}U` : formatMoney(position.remainingCost)}</strong></span><span>浮盈亏 <strong data-tone="${positionPnlTone}">${positionPnl}</strong></span><span>目标卖价 <strong>${targetLabel}</strong></span></div>
               <div class="detail-actions">${marketLink}<details class="strategy-detail" ${strategyOpenIds.has(position.tokenId) ? "open" : ""}><summary>策略详情</summary>
-                <div class="cycle-summary"><span>当前买盘可卖 <strong>${unpriced ? "暂无报价" : `${formatQuantity(position.executableSellQuantity)} · ${formatMoney(position.executableSellValue)}`}</strong></span><span>各档目标 <strong>${targets.map(formatCents).join("、") || "—"}</strong></span><span>事件状态 <strong>${escapeHtml(cycleStatus)}</strong></span><span>冻结预算 <strong>${position.cycleBudget == null ? "—" : formatMoney(position.cycleBudget)}</strong></span><span>本轮已用 <strong>${formatMoney(position.cycleSpent)}</strong></span>${stopLossSummary}</div>
+                <div class="cycle-summary"><span>当前买盘可卖 <strong>${residual ? "低于最小卖单份额" : unpriced ? "暂无报价" : `${formatQuantity(position.executableSellQuantity)} · ${formatMoney(position.executableSellValue)}`}</strong></span><span>各档目标 <strong>${targets.map(formatCents).join("、") || "—"}</strong></span><span>事件状态 <strong>${escapeHtml(cycleStatus)}</strong></span><span>冻结预算 <strong>${position.cycleBudget == null ? "—" : formatMoney(position.cycleBudget)}</strong></span><span>本轮已用 <strong>${formatMoney(position.cycleSpent)}</strong></span>${stopLossSummary}</div>
                 <div class="progress-heading"><span>市场进度</span><strong>${progressText}</strong></div>${progressMarkup(position.progressPercent, "市场进度")}
               </details></div>
             </div>
@@ -1895,7 +1909,8 @@ function moveCurve(days) {
 function drawCurve() {
   ui.curveAccountVisible = ui.displayMode !== "LIVE" || liveAccountVisible();
   const svg = $("#equity-svg"), button = $("#equity-chart"), view = currentCurveWindow();
-  const segments = curveSegments(curveWindowPoints(curvePoints(), view));
+  const windowPoints = curveWindowPoints(curvePoints(), view);
+  const segments = curveSegments(windowPoints);
   const valid = segments.flat().filter(point => point.at >= view.from && point.at <= view.to);
   const w = Math.max(180, button.getBoundingClientRect().width), h = 200, left = 12, right = 12, top = 16, bottom = 28;
   svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
@@ -1912,8 +1927,13 @@ function drawCurve() {
   $("#curve-latest").hidden = !view || view.atLatest;
   $("#curve-period").textContent = !view || view.atLatest ? "近 7 天" : "历史";
   $("#curve-status").textContent = view?.canOlder || view?.canNewer ? "左右拖动查看历史" : "";
-  $("#curve-note").hidden = !ui.performanceError;
-  $("#curve-note").textContent = ui.performanceError ? "历史更新失败，暂显示上次记录。" : "";
+  const incomplete = curvePoints().some(point => point.incomplete &&
+    point.sampledThrough >= view?.from && point.sampledFrom <= view?.to);
+  const notices = [];
+  if (ui.performanceError) notices.push("历史更新失败，暂显示上次记录。");
+  if (incomplete) notices.push("部分时段缺少完整估值，曲线显示各时段最后一次有效观测。");
+  $("#curve-note").hidden = !notices.length;
+  $("#curve-note").textContent = notices.join(" ");
   $("#curve-note").title = ui.performanceError || "";
   if (!view || !valid.length) {
     add("text", {x:w/2,y:90,"text-anchor":"middle"}, ui.displayMode === "LIVE" && !liveAccountVisible()
@@ -1936,8 +1956,9 @@ function drawCurve() {
   add("circle", {...plot,cx:x(selected.at),cy:y(Number(selected.pnl)),r:3.5,class:"curve-point"});
   if (ui.chartIndex !== null) {
     add("line", {x1:x(selected.at),x2:x(selected.at),y1:top,y2:h-bottom,class:"curve-guide"});
-    const date = ui.curveGranularity === "D" && Number.isInteger(selected.bucket) ? `${utcDayFormatter.format(selected.bucket * 86400000)} UTC` : formatDate(selected.at);
-    $("#curve-status").textContent = `${date} · ${formatMoney(selected.pnl,true)}`;
+  }
+  if (ui.chartIndex !== null || selected.incomplete) {
+    $("#curve-status").textContent = `有效观测 ${formatDate(selected.at)} · ${formatMoney(selected.pnl,true)}`;
   }
   const dateFormat = new Intl.DateTimeFormat("zh-CN", {month:"2-digit",day:"2-digit",...(ui.curveGranularity === "D" ? {timeZone:"UTC"} : {})});
   add("text", {x:left,y:h-4,"text-anchor":"start"}, dateFormat.format(view.from));

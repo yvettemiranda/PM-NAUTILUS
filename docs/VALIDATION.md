@@ -2,7 +2,20 @@
 
 当前版本入口为 [`main`](https://github.com/yvettemiranda/PM-NAUTILUS/tree/main)。十账户时期的原始验证可在 [版本维护记录](VERSIONS.md)及 Git 提交历史中追溯。
 
-TEST 1 持续录制的当前发布与线上验收见 [HANDOFF](../HANDOFF.md)。以下保留此前版本的验收及性能边界。
+TEST 1 的服务器版本、验收时点和录制状态见 [HANDOFF](../HANDOFF.md)。
+
+## 2026-12-01 本地发布验证
+
+本批基于 `ad964f1`，macOS 全量 Python 测试 1,633 项通过，28 项 Linux 部署脚本测试跳过，出现两条依赖弃用提示。最终行情专项复验 323 项通过。Node 115 项通过，Ruff 静态检查、192 个文件的格式检查及 `app.js` 语法检查通过。双架构 CI、Docker 镜像与服务器验收按实际发布另行登记。
+
+| 范围 | 本地验证的行为 |
+| --- | --- |
+| 历史净值与尾仓 | 同桶末尾缺测保留最后一次有效观测，整个桶缺测或重启保留断点。已卖出的小额残仓计入资产与剩余成本，首次部分成交或有在途订单的仓位继续正常展示。[曲线](../tests/test_performance.py) · [持仓](../tests/test_partial_valuation_views.py) |
+| 价格步长变化 | 局部重订阅期间同组其他盘口继续使用。隔离标的拒绝迟到快照，重启后须取得有效恢复证据。有持仓或在途订单时使用账户保护路径。[重订阅](../tests/test_market_efficiency.py) · [隔离与重启](../tests/test_market_tick_recovery.py) |
+| LIVE 只读网络故障 | 查询暂时失败时阻止新意图或订单越过提交边界。恢复后重新核对并按最新行情仲裁，手动暂停、账实不符和未确认的提交仍受保护。[账户核对](../tests/test_live_health.py) · [提交边界](../tests/test_live_full_optimization.py) |
+| LIVE 赎回 | 普通二元输方在至少 32 块确认深度验证代币身份、原始赔付和数量，再复核最新余额。测试覆盖未知余额、微小正赔付、旧在途交易、核销重启只记一次、未销毁余额对账，以及调低门槛后继续赎回。负风险市场继续走链上交易路径。[链上证明](../tests/test_position_custody.py) · [结算与恢复](../tests/test_live_redemption.py) · [交易顺序](../tests/test_redemption_ownership.py) |
+
+这些 LIVE 测试使用临时账本和受控响应。真实钱包成交、正额到账、归零核销与生产网络故障恢复仍待相应运行证据。
 
 ## TEST 1 持续录制验证
 

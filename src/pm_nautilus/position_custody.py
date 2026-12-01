@@ -9,6 +9,7 @@ import re
 
 from web3 import Web3
 
+from .config import SCALE
 from .preflight import _read_parallel
 from .redemption import CTF, PUSD
 
@@ -38,12 +39,13 @@ def _uint(value):
 
 
 class PositionCustody:
-    def __init__(self, rpc, funder):
+    def __init__(self, rpc, funder, *, confirmations=0):
         if not isinstance(funder, str) or not Web3.is_address(funder):
             raise ValueError("Invalid custody wallet")
         self.rpc = rpc
         self.funder = Web3.to_checksum_address(funder)
         self.block = None
+        self.confirmations = confirmations
 
     def _anchor(self):
         if self.block is not None:
@@ -53,6 +55,11 @@ class PositionCustody:
         block = self.rpc.query("eth_blockNumber", [])
         if not isinstance(block, str) or not re.fullmatch(r"0x[0-9a-fA-F]+", block):
             raise ValueError("Invalid custody block")
+        if self.confirmations:
+            height = int(block, 16) - self.confirmations
+            if height < 0:
+                raise ValueError("Insufficient custody block history")
+            block = hex(height)
         self.rpc.block = block
         code = self.rpc.query("eth_getCode", [CTF, block])
         if not isinstance(code, str) or not re.fullmatch(r"0x(?:[0-9a-fA-F]{2})+", code):
@@ -163,3 +170,65 @@ class PositionCustody:
         # A positive opposite balance remains an obligation to reconcile. Never
         # use an API price or a rounded payout to dismiss that other entitlement.
         return self.balances((opposite,))[opposite] == 0
+
+    def verify_owned_loss(self, claim):
+        """Prove this program's full standard-market loss at the anchored block."""
+        if claim.get("neg_risk") is not False or claim.get("amount") != 0:
+            raise ValueError("Unsupported zero-payout claim")
+        tid = token_id(claim["token_id"])
+        pair = tuple(claim["payouts"])
+        if len(pair) != 2 or tid not in pair or claim["payouts"][tid] != 0:
+            raise ValueError("Invalid zero-payout outcomes")
+        index = pair.index(tid)
+        if claim["payouts"][pair[1 - index]] != SCALE:
+            raise ValueError("Invalid opposite outcome payout")
+        quantity = _uint(claim["rights"][tid])
+        if not quantity or claim["rights"] != {tid: quantity}:
+            raise ValueError("Invalid zero-payout rights")
+        row = {
+            "condition_id": claim["condition_id"],
+            "token_id": tid,
+            "opposite_token_id": pair[1 - index],
+            "outcome_index": index,
+            "negative_risk": False,
+        }
+        if not self.is_resolved_zero(row) or self.balances((tid,))[tid] != quantity:
+            raise ValueError("Zero payout or exact owned balance could not be verified")
+        return self.block
+
+
+def unburned_rights(claim, *, credited_only=True):
+    """Before local credit the original cycle still owns these same shares."""
+    if not claim or ("unburned_rights" not in claim and "zero_payout_block" not in claim):
+        return {}
+    if credited_only and claim.get("state") != "CREDITED":
+        return {}
+    tid = token_id(claim["token_id"])
+    rights = claim.get("unburned_rights")
+    if (
+        claim.get("state") not in {"CONFIRMED", "CREDITED"}
+        or claim.get("cash_included") is not True
+        or claim.get("neg_risk") is not False
+        or claim.get("amount") != 0
+        or claim["payouts"].get(tid) != 0
+        or not isinstance(claim.get("zero_payout_block"), str)
+        or not re.fullmatch(r"0x[0-9a-f]+", claim["zero_payout_block"])
+        or not isinstance(rights, dict)
+        or set(rights) != {tid}
+        or not _uint(rights[tid])
+        or rights != claim["rights"]
+    ):
+        raise ValueError("Invalid unburned settlement rights")
+    return rights
+
+
+def ledger_wallet_positions(business):
+    """Known wallet custody includes only our active cycles and unburned losses."""
+    positions = {}
+    for cycle in business["cycles"].values():
+        tid, quantity = cycle["token_id"], _uint(cycle["quantity"])
+        positions[tid] = positions.get(tid, 0) + quantity
+    for claim in business["claims"].values():
+        for tid, quantity in unburned_rights(claim).items():
+            positions[tid] = positions.get(tid, 0) + quantity
+    return positions

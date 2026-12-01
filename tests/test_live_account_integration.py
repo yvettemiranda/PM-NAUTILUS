@@ -43,6 +43,7 @@ def test_buy_requires_exact_chain_holdings_for_both_outcomes():
     client = SimpleNamespace(
         owner=owner,
         wallet=wallet,
+        _custody_rechecks={},
         _check_open_orders=AsyncMock(return_value=True),
     )
     assert asyncio.run(LiveExecution._check_buy_account(client, yes))

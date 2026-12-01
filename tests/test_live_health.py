@@ -17,8 +17,9 @@ from pm_nautilus.views import dashboard
 DAY = 86_400_000_000_000
 
 
+@pytest.mark.parametrize("manual_pause", [False, True])
 @pytest.mark.parametrize("valid", [True, False])
-def test_live_health_recovers_only_after_complete_validation(monkeypatch, valid):
+def test_live_health_recovers_only_after_complete_validation(monkeypatch, valid, manual_pause):
     values = {}
     owner = SimpleNamespace(
         status="RUNNING",
@@ -57,6 +58,8 @@ def test_live_health_recovers_only_after_complete_validation(monkeypatch, valid)
         rounds.append((client.ready, owner.status, values.get("live_error")))
         if len(rounds) == 1:
             # A transport failure must not claim that custody or the journal was checked.
+            if manual_pause:
+                owner.pause()
             owner.validate_async.assert_not_awaited()
             client.generate_position_status_reports.assert_not_awaited()
         else:
@@ -66,8 +69,12 @@ def test_live_health_recovers_only_after_complete_validation(monkeypatch, valid)
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(LiveExecution.maintain(client))
 
-    assert rounds[0] == (False, "PAUSED", "ConnectionError")
-    assert rounds[1] == (valid, "PAUSED", None if valid else "ValueError")
+    assert rounds[0] == (False, "RUNNING", "账户只读核对暂时不可用，等待重新核对")
+    assert rounds[1] == (
+        valid,
+        "RUNNING" if valid and not manual_pause else "PAUSED",
+        None if valid else "ValueError",
+    )
     assert client.sync_owned.await_count == 2
     client.generate_position_status_reports.assert_awaited_once_with(None)
     owner.validate_async.assert_awaited_once_with()
@@ -166,3 +173,76 @@ def test_dashboard_filters_history_and_batches_active_event_locks(tmp_path, monk
             assert any("USING INDEX intents_open" in row[3] for row in plan), plan
     finally:
         store.close()
+
+
+def test_pending_unknown_post_blocks_clean_maintenance_until_its_terminal_evidence(monkeypatch):
+    intent = {"terminal": False, "submit_unknown": True}
+    store = SimpleNamespace(intent=lambda oid: intent, put=Mock())
+    owner = SimpleNamespace(store=store, status="PAUSED", pause=Mock(), drain=Mock())
+    client = SimpleNamespace(
+        owner=owner,
+        ready=False,
+        open_orders_clear=True,
+        _reconcile_requested=asyncio.Event(),
+        _ledger_ok=True,
+        _unknown_submits={"unconfirmed-fak"},
+        sync_owned=AsyncMock(),
+        generate_position_status_reports=AsyncMock(),
+        _validate_ledger=AsyncMock(return_value={"ok": True}),
+        _check_open_orders=AsyncMock(),
+    )
+    seen = []
+
+    async def next_round(_wait, timeout):
+        _wait.close()
+        seen.append((client.ready, owner.status))
+        if len(seen) == 1:
+            intent["terminal"] = True
+            raise TimeoutError
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr("pm_nautilus.live.asyncio.wait_for", next_round)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(LiveExecution.maintain(client))
+    assert seen == [(False, "PAUSED"), (True, "PAUSED")]
+    owner.drain.assert_called_once()
+    assert not client._unknown_submits
+
+
+def test_running_outage_defers_quotes_before_intents_and_recovers_by_fresh_arbitration(tmp_path):
+    from test_live_recovery import controlled_runtime, flush, fund, token
+    from pm_nautilus.live import _hold_read_gate
+
+    async def run():
+        async with controlled_runtime(tmp_path / "outage.sqlite") as runtime:
+            await fund(runtime)
+            t = token(runtime)
+            runtime.add_tokens([t])
+            client = runtime.client
+            client.ready = client.open_orders_clear = True
+            runtime.start()
+            _hold_read_gate(client)
+            for n in range(12):
+                runtime.book(t.token_id, [(90_000, 100_000_000)], [(100_000, 10_000_000 + n)])
+                assert runtime.submit(t, "SELL", 5_000_000, 100_000) is None
+            assert runtime.status == "RUNNING"
+            assert not runtime.store.intents() and not runtime.store.events()
+            assert client._deferred_events == {t.event_id}
+            # With the feed now quiet, only reconciliation dirties the Event.
+            client.sync_owned = AsyncMock()
+            client.generate_position_status_reports = AsyncMock()
+            client._http_client.get_open_orders = Mock(return_value=[])
+            task = asyncio.create_task(client.maintain())
+            try:
+                async with asyncio.timeout(3):
+                    while not runtime.store.intents():
+                        await asyncio.sleep(0)
+                await flush()
+                (intent,) = runtime.store.intents().values()
+                assert intent["kind"] == "BUY" and intent["execution_limit"] == 100_000
+                assert client.ready and not client._deferred_events
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())

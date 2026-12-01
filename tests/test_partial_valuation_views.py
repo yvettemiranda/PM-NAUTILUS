@@ -231,3 +231,47 @@ def test_cost_estimate_does_not_backfill_strict_performance_history(tmp_path):
         assert samples[0]["pnl"] is not None and samples[0]["total"] is not None
     finally:
         r.close()
+
+
+def test_below_minimum_after_sale_is_display_only_and_retains_cycle(tmp_path):
+    r, tokens = owned_positions(tmp_path, 2)
+    first, second = tokens
+    try:
+        # A partial target fill leaves one micro-share in the first cycle.
+        r.book(first.token_id, [(35_000, 49_999_999)], [(40_000, 50_000_000)])
+        original = deepcopy(r.business)
+        changes = r.store.db.total_changes
+        rows, totals = portfolio_view(r)
+        assert [row["tokenId"] for row in rows] == [second.token_id, first.token_id]
+        assert not rows[0]["belowSellMinimumAfterExit"]
+        assert rows[-1]["belowSellMinimumAfterExit"] and rows[-1]["quantity"] == "0.000001"
+        assert totals["residualCount"] == 1
+        assert totals["residualCost"] == rows[-1]["remainingCost"] == "0.000001"
+        assert portfolio_view(r, 1) == ([rows[0]], totals)
+        assert r.business == original and r.store.db.total_changes == changes
+        assert r.validate()["ok"]
+        r.store.save_intent(
+            "pending-exit",
+            {
+                "event_id": first.event_id,
+                "terminal": False,
+                "token_id": first.token_id,
+                "side": "SELL",
+                "kind": "TARGET",
+            },
+        )
+        assert portfolio_view(r, 0)[1]["residualCount"] == 0
+    finally:
+        r.close()
+
+
+def test_small_first_fill_can_still_accumulate(tmp_path):
+    r, _, t = setup(tmp_path)
+    try:
+        r.book(t.token_id, [(15_000, 100_000_000)], [(20_000, 1_000_000)])
+        r.start()
+        rows, portfolio = portfolio_view(r)
+        assert rows[0]["quantity"] == "1"
+        assert not rows[0]["belowSellMinimumAfterExit"] and portfolio["residualCount"] == 0
+    finally:
+        r.close()

@@ -62,6 +62,8 @@ def runtime(store, *, new_claims=True):
                 "generation": store.generation,
                 "state": "IDENTIFIED",
                 "amount": 0,
+                "payouts": {key: 0, "opposite": 1_000_000},
+                "neg_risk": True,
                 "error": None,
             }
             for key in ("first", "second")
@@ -75,6 +77,51 @@ def runtime(store, *, new_claims=True):
         client=SimpleNamespace(_update_account_state=AsyncMock()),
         settlement_fill=Mock(),
     )
+
+
+def test_reconcile_submitted_then_positive_receivable_before_zero_proofs(tmp_path):
+    async def run():
+        store = Store(tmp_path / "LIVE/state.sqlite", "LIVE")
+        try:
+            owner = runtime(store)
+            first, second = owner.business["claims"].values()
+            second.update(amount=1_000_000, payouts={"second": 1_000_000, "opposite": 0})
+            owner.business["claims"]["pending"] = dict(
+                first, condition_id="pending", state="SUBMITTED"
+            )
+            service = RedemptionService(owner, None, Wallet())
+            service.advance = AsyncMock()
+            await service.run_once()
+            assert [call.args[0]["condition_id"] for call in service.advance.await_args_list] == [
+                "pending",
+                "second",
+                "first",
+            ]
+        finally:
+            store.close()
+
+    asyncio.run(run())
+
+
+def test_deferred_small_receivable_does_not_block_next_account_nonce(tmp_path):
+    async def run():
+        wallet = Wallet()
+        wallet.broadcast_error = None
+        store = Store(tmp_path / "LIVE/state.sqlite", "LIVE")
+        try:
+            owner = runtime(store)
+            first = owner.business["claims"]["first"]
+            first["amount"] = 25_000
+            first["payouts"] = {"first": 1_000_000, "opposite": 0}
+            store.put("business", owner.business)
+            await RedemptionService(owner, None, wallet).run_once()
+            assert first["state"] == "DEFERRED_SMALL"
+            assert owner.business["claims"]["second"]["state"] == "SUBMITTED"
+            assert wallet.claim_preparations == ["second"]
+        finally:
+            store.close()
+
+    asyncio.run(run())
 
 
 def test_unknown_claim_keeps_account_nonce_across_restart_and_later_confirmation(tmp_path):

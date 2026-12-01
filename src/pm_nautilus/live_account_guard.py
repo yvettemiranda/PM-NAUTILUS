@@ -9,6 +9,34 @@ import asyncio
 from dataclasses import dataclass
 from typing import Callable, Mapping
 
+import httpx
+import requests
+from py_clob_client_v2.exceptions import PolyApiException
+
+
+def transient_read_error(exc):
+    """Classify only a known read failure. Never apply this to a possible POST."""
+    if isinstance(exc, PolyApiException):
+        if exc.status_code is None:
+            # The pinned CLOB SDK wraps httpx.RequestError, retaining its context.
+            exc = exc.__context__
+        else:
+            return 500 <= exc.status_code < 600
+    if isinstance(exc, (httpx.HTTPStatusError, requests.HTTPError)):
+        return exc.response is not None and 500 <= exc.response.status_code < 600
+    return isinstance(
+        exc,
+        (
+            TimeoutError,
+            ConnectionError,
+            httpx.NetworkError,
+            httpx.TimeoutException,
+            httpx.RemoteProtocolError,
+            requests.ConnectionError,
+            requests.Timeout,
+        ),
+    )
+
 
 @dataclass(frozen=True)
 class OpenOrderAudit:
@@ -42,7 +70,9 @@ def _owned_open_venue_ids(intents: Mapping[str, dict]) -> set[str] | None:
 async def _observed_open_venue_ids(client) -> tuple[set[str] | None, str | None]:
     try:
         rows = await asyncio.to_thread(client.get_open_orders)
-    except Exception:
+    except Exception as exc:
+        if transient_read_error(exc):
+            return None, "OPEN_ORDER_READ_UNAVAILABLE"
         return None, "OPEN_ORDER_LOOKUP_FAILED"
     if not isinstance(rows, list):
         return None, "INVALID_OPEN_ORDER_RESPONSE"

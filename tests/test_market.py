@@ -223,16 +223,15 @@ def test_unsupported_tick_change_blocks_new_orders_without_discarding_rights(tmp
     r.start()
     quantity = r.business["cycles"][t.event_id]["quantity"]
     s = MarketService(r)
-    with pytest.raises(ConnectionError, match="tick 变化"):
-        s.message(
-            {
-                "event_type": "tick_size_change",
-                "asset_id": t.token_id,
-                "market": t.condition_id,
-                "new_tick_size": "0.0025",
-            },
-            {t.token_id},
-        )
+    s.message(
+        {
+            "event_type": "tick_size_change",
+            "asset_id": t.token_id,
+            "market": t.condition_id,
+            "new_tick_size": "0.0025",
+        },
+        {t.token_id},
+    )
     assert r.status == "PAUSED"
     assert r.tokens[t.token_id].open is False
     assert r.business["cycles"][t.event_id]["quantity"] == quantity

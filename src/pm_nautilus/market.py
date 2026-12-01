@@ -9,6 +9,7 @@ import random
 import re
 import ssl
 from collections import defaultdict
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -241,6 +242,8 @@ class MarketService:
         self.active_groups = {}
         self.sockets = {}
         self._ws_ssl_context = None
+        self._tick_versions = {}
+        self._tick_at = runtime.store.get("unsupported_tick_timestamps", {})
         self._availability_next_check = {}
         self._availability_fresh_pending = set()
         self._availability_subscribe_pending = set()
@@ -269,6 +272,9 @@ class MarketService:
         self.unsupported_ticks = runtime.store.get("unsupported_ticks", {})
         if hub is not None:
             hub.services.add(self)
+            hub.unsupported_ticks.update(self.unsupported_ticks)
+            for tid, at in self._tick_at.items():
+                hub._tick_at[tid] = max(at, hub._tick_at.get(tid, 0))
 
     def capture_control(self, *, refresh=False):
         if self.capture is not None:
@@ -455,6 +461,7 @@ class MarketService:
         tokens = {}
         seen = set()
         checked_markets = set()
+        scan_versions = self._tick_versions.copy()
         after_cursor = None
         cursors = set()
         try:
@@ -499,11 +506,9 @@ class MarketService:
                         include_independent=include_independent,
                         include_augmented=include_augmented,
                     ):
-                        if t.token_id not in self.unsupported_ticks:
-                            # Keep only one immutable metadata graph across
-                            # unchanged pages; publication still waits for all pages.
-                            previous = r.tokens.get(t.token_id)
-                            tokens[t.token_id] = previous if previous == t else t
+                        # normalize accepts only SDK-supported ticks.
+                        previous = r.tokens.get(t.token_id)
+                        tokens[t.token_id] = previous if previous == t else t
                     checked_markets.update(
                         str(m["id"])
                         for m in event.get("markets") or []
@@ -527,6 +532,18 @@ class MarketService:
                 return
             # Commit discovery only after all pages succeed. Missing old tokens remain
             # available for held-position identity, but cannot open new cycles.
+            await self._confirm_supported_ticks(tokens, scan_versions, generation)
+            if (
+                self.closed
+                or not self.storage_available
+                or getattr(r.store, "generation", None) != generation
+            ):
+                return
+            for tid, version in self._tick_versions.items():
+                if version != scan_versions.get(tid, 0) and tid in tokens and tid in r.tokens:
+                    tokens[tid] = replace(tokens[tid], tick=r.tokens[tid].tick)
+            for tid in self.unsupported_ticks:
+                tokens.pop(tid, None)
             merged = [replace(t, open=False) for tid, t in r.tokens.items() if tid not in tokens]
             r.add_tokens(merged + list(tokens.values()), [t["id"] for t in self.categories])
             self.scan_status["lastScanAt"] = datetime.now(timezone.utc).isoformat()
@@ -569,9 +586,148 @@ class MarketService:
             recovering = self.runtime.market_recovering = set()
         return recovering
 
+    def _tick_services(self):
+        return (self,)
+
+    def _save_tick_quarantine(self):
+        store = self.runtime.store
+        with getattr(store, "transaction", nullcontext)():
+            store.put("unsupported_ticks", self.unsupported_ticks)
+            store.put(
+                "unsupported_tick_timestamps",
+                {tid: self._tick_at[tid] for tid in self.unsupported_ticks if tid in self._tick_at},
+            )
+
+    async def _confirm_supported_ticks(self, tokens, scan_versions, generation):
+        # Gamma may lag a venue control event even on the next complete scan.
+        # Only quarantine recovery or a conflict with an observed grid needs CLOB.
+        services = self._tick_services()
+        check_ids = set().union(*(service.unsupported_ticks for service in services))
+        for tid in scan_versions:
+            proposed = tokens.get(tid)
+            previous = self.runtime.tokens.get(tid)
+            if proposed and previous and proposed.tick != previous.tick:
+                check_ids.add(tid)
+        proposals = []
+        for tid in check_ids:
+            token = tokens.get(tid)
+            if (
+                not token
+                or not token.open
+                or self._tick_versions.get(tid) != scan_versions.get(tid)
+            ):
+                continue
+            proposals.append(token)
+            previous = self.runtime.tokens.get(tid)
+            if previous and previous.tick != token.tick:
+                tokens[tid] = replace(token, tick=previous.tick)
+        if not proposals:
+            return
+        limit = asyncio.Semaphore(4)
+
+        async def venue_timestamp(token):
+            async with limit:
+                try:
+                    book = await self.get(CLOB_BOOK, token_id=token.token_id)
+                    if (
+                        book["asset_id"] == token.token_id
+                        and book["market"] == token.condition_id
+                        and micros(book["tick_size"]) == token.tick
+                    ):
+                        return int(book["timestamp"]) * 1_000_000
+                except (httpx.HTTPError, TypeError, ValueError, KeyError):
+                    pass
+                return 0
+
+        timestamps = await asyncio.gather(*(venue_timestamp(token) for token in proposals))
+        if (
+            self.closed
+            or not self.storage_available
+            or getattr(self.runtime.store, "generation", None) != generation
+        ):
+            return
+        # Publish together after the final await. Intervening WS changes win.
+        for token, at in zip(proposals, timestamps, strict=True):
+            tid = token.token_id
+            if self._tick_versions.get(tid) != scan_versions.get(tid) or at <= max(
+                service._tick_at.get(tid, 0) for service in services
+            ):
+                continue
+            tokens[tid] = token
+            self.runtime.disconnect([tid])
+            for service in services:
+                if service.closed:
+                    continue
+                if tid in service.unsupported_ticks:
+                    service.unsupported_ticks.pop(tid)
+                    service._save_tick_quarantine()
+                known = service.runtime.tokens.get(tid)
+                if (
+                    service is not self
+                    and tid not in service.runtime.monitored
+                    and tid in service.runtime.books
+                ):
+                    # Hub disconnect already covered subscribed consumers. An
+                    # idle consumer can still retain a book until its next plan.
+                    service.runtime.disconnect([tid])
+                if service is self or known is not None:
+                    service._tick_at[tid] = at
+                    service._availability_timestamp_floor[tid] = max(
+                        at, service._availability_timestamp_floor.get(tid, 0)
+                    )
+                    if service is not self and known.tick != token.tick:
+                        service.runtime.add_tokens([replace(known, tick=token.tick)])
+
+    def _reset_tick_book(self, tid, tick, ts):
+        if tick in SUPPORTED_CLOB_TICKS:
+            book = self.runtime.books.get(tid)
+            self._availability_timestamp_floor[tid] = max(
+                ts + 1 if ts else 0,
+                book.timestamp if book else 0,
+                self._availability_timestamp_floor.get(tid, 0),
+            )
+        else:
+            # All quote frames are blocked for this token. It should not keep
+            # every periodic TEST plan in baseline-recovery mode indefinitely.
+            self._availability_timestamp_floor.pop(tid, None)
+        self.runtime.disconnect([tid])
+
+    def _snapshot_matches_tick(self, tid, bids, asks):
+        if tid not in self._availability_timestamp_floor:
+            return True
+        tick = self.runtime.tokens[tid].tick
+        return all(price % tick == 0 for levels in (bids, asks) for price, size in levels if size)
+
+    def _new_tick(self, token, msg, ts):
+        tick = micros(msg["new_tick_size"])
+        if tick <= 0:
+            raise ValueError("无效 tick 变更")
+        tid = token.token_id
+        previous_at = self._tick_at.get(tid, 0)
+        if previous_at and (ts < previous_at or ts == previous_at and tick in SUPPORTED_CLOB_TICKS):
+            return None
+        if tid in self.unsupported_ticks and tick in SUPPORTED_CLOB_TICKS:
+            # A late or unsequenced frame cannot release a quarantine. When
+            # supplied, the old grid must agree with the held venue control.
+            if (
+                not previous_at
+                or not ts
+                or (
+                    "old_tick_size" in msg
+                    and micros(msg["old_tick_size"]) != self.unsupported_ticks[tid]
+                )
+            ):
+                return None
+        if ts:
+            self._tick_at[tid] = ts
+        if tick == token.tick and self.unsupported_ticks.get(tid, tick) == tick:
+            return None
+        self._tick_versions[tid] = self._tick_versions.get(tid, 0) + 1
+        return tick
+
     def desired_subscription_ids(self):
         unavailable = getattr(self.runtime, "market_availability", {})
-        return set(self.runtime.monitored) - unavailable.keys()
+        return set(self.runtime.monitored) - unavailable.keys() - self.unsupported_ticks.keys()
 
     def availability_refresh_due(self, token):
         return asyncio.get_running_loop().time() >= self._availability_next_check.get(
@@ -637,8 +793,9 @@ class MarketService:
                 requested_at = asyncio.get_running_loop().time()
                 for tid in ids:
                     book = self.runtime.books.get(tid)
-                    self._availability_timestamp_floor[tid] = (
-                        book.timestamp if book is not None else 0
+                    self._availability_timestamp_floor[tid] = max(
+                        self._availability_timestamp_floor.get(tid, 0),
+                        book.timestamp if book is not None else 0,
                     )
                     self._availability_fresh_pending.add(tid)
                     self._availability_subscribe_pending.add(tid)
@@ -724,7 +881,7 @@ class MarketService:
             # unavailable held token is the special case requiring in-place
             # removal so its healthy peers retain uninterrupted books.
             unavailable = getattr(self.runtime, "market_availability", {})
-            if removed and not (removed & unavailable.keys()):
+            if removed and not (removed & (unavailable.keys() | self.unsupported_ticks.keys())):
                 task = self.tasks.pop(group)
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
@@ -805,6 +962,8 @@ class MarketService:
             _prepared = None
         allowed = set(allowed) - getattr(r, "market_availability", {}).keys()
         kind = msg.get("event_type")
+        if self.unsupported_ticks and kind != "tick_size_change":
+            allowed.difference_update(self.unsupported_ticks)
         ts = int(msg.get("timestamp", 0)) * 1_000_000
         if kind == "price_change":
             affected = [] if self.capture is not None and self.capture.recording() else None
@@ -847,8 +1006,11 @@ class MarketService:
                         return _prepared.book_levels(side)
                     return [(micros(x["price"]), micros(x["size"])) for x in msg[side]]
 
+                bids, asks = levels("bids"), levels("asks")
+                if not self._snapshot_matches_tick(tid, bids, asks):
+                    return
                 before_revision = r.books[tid].revision
-                r.book(tid, levels("bids"), levels("asks"), ts)
+                r.book(tid, bids, asks, ts)
                 if r.books[tid].ready and r.books[tid].revision != before_revision:
                     was_recovering = tid in self._availability_fresh_pending
                     self._availability_fresh_pending.discard(tid)
@@ -864,23 +1026,33 @@ class MarketService:
         elif kind == "tick_size_change":
             tid = msg.get("asset_id")
             if tid in allowed and msg.get("market") == r.tokens[tid].condition_id:
-                t = replace(r.tokens[tid], tick=micros(msg["new_tick_size"]))
-                if t.tick <= 0:
-                    raise ValueError("无效 tick 变更")
+                tick = self._new_tick(r.tokens[tid], msg, ts)
+                if tick is None:
+                    return
+                t = replace(r.tokens[tid], tick=tick)
                 if self.capture is not None:
                     self.capture.observe("tick", tid, t.tick)
                 if t.tick not in SUPPORTED_CLOB_TICKS:
                     self.unsupported_ticks[tid] = t.tick
-                    r.store.put("unsupported_ticks", self.unsupported_ticks)
+                    self._save_tick_quarantine()
                     t = replace(t, open=False)
-                    self.remember_error("serviceError", ValueError("市场 tick 不受当前 SDK 支持"))
-                    r.pause()
+                    exposed = any(
+                        row["token_id"] == tid and row["quantity"] > 0
+                        for row in r.business["cycles"].values()
+                    ) or any(
+                        row["token_id"] == tid for row in r.store.intents(active_only=True).values()
+                    )
+                    if exposed:
+                        self.remember_error(
+                            "serviceError", ValueError("持仓或在途订单的 tick 不受支持")
+                        )
+                        r.pause()
                 elif tid in self.unsupported_ticks:
                     self.unsupported_ticks.pop(tid)
-                    r.store.put("unsupported_ticks", self.unsupported_ticks)
+                    self._save_tick_quarantine()
+                self._reset_tick_book(tid, tick, ts)
                 r.add_tokens([t])
-                r.disconnect([tid])
-                raise ConnectionError("tick 变化，需要新完整盘口")
+                return tid
 
     def subscription_ids(self, group):
         return tuple(sorted(self.active_groups.get(group, group)))
@@ -1014,7 +1186,9 @@ class MarketService:
                 next_ping = loop.time() + HEARTBEAT_SECONDS
             if now >= next_recovery:
                 missing = [
-                    tid for tid in self.subscription_ids(group) if not self.runtime.books[tid].ready
+                    tid
+                    for tid in self.subscription_ids(group)
+                    if tid not in self.unsupported_ticks and not self.runtime.books[tid].ready
                 ]
                 if missing:
                     # Only retry missing snapshots; quiet but complete books stay valid.
@@ -1039,7 +1213,17 @@ class MarketService:
             for msg in messages if isinstance(messages, list) else [messages]:
                 # Read per message: a subscription change during the yield below
                 # applies to the next message. message() copies this set.
-                self.message(msg, self.subscription_members(group))
+                changed = self.message(msg, self.subscription_members(group))
+                if changed is not None and changed in self.subscription_members(group):
+                    async with self.subscription_lock:
+                        if changed in self.subscription_members(group):
+                            await ws.send(
+                                json.dumps({"operation": "unsubscribe", "assets_ids": [changed]})
+                            )
+                            if changed not in self.unsupported_ticks:
+                                await ws.send(
+                                    json.dumps({"operation": "subscribe", "assets_ids": [changed]})
+                                )
                 # Large snapshot bursts must allow other sockets' timers to run.
                 await asyncio.sleep(0)
             if self.streams[group]["state"] != "READY" and all(
@@ -1314,6 +1498,9 @@ class PublicMarketHub(MarketService):
         # Discovery is shared, but each consumer commits only to its own ledger.
         return any(not s.closed and s.storage_available for s in self.services)
 
+    def _tick_services(self):
+        return (self, *(service for service in self.services if not service.closed))
+
     def market_scope(self):
         scopes = [s.market_scope() for s in self.services if not s.closed and s.storage_available]
         return any(scope[0] for scope in scopes), any(scope[1] for scope in scopes)
@@ -1388,6 +1575,7 @@ class PublicMarketHub(MarketService):
                     tid: token
                     for tid, token in self.runtime.tokens.items()
                     if token.open
+                    and token.tick in SUPPORTED_CLOB_TICKS
                     and tid not in service.unsupported_ticks
                     and (include_independent or not token.independent_market)
                     and (include_augmented or not token.augmented_neg_risk)
@@ -1501,12 +1689,11 @@ class PublicMarketHub(MarketService):
                             event_type="tick_size_change",
                             asset_id=tid,
                             market=consumer.condition_id,
+                            timestamp=self._tick_at.get(tid, 0) // 1_000_000,
                             new_tick_size=f"{source.tick // 1_000_000}.{source.tick % 1_000_000:06d}",
                         ),
                         {tid},
                     )
-                except ConnectionError:
-                    pass  # The existing shared source already owns recovery.
                 except Exception as exc:
                     self.consumer_error(service, exc)
         # A consumer can arrive with a previously connected book. Until the
@@ -1554,12 +1741,12 @@ class PublicMarketHub(MarketService):
         # Existing sockets are subscription slots. Removing one consumer's IDs
         # changes subscriptions in place, so another consumer never reconnects
         # merely because TEST was cleared or closed.
-        removed_any = False
+        repack = False
         retiring = {}
         for group in list(self.tasks):
             if self.active_groups[group] & monitored:
                 continue
-            removed_any = removed_any or bool(self.active_groups[group])
+            repack |= bool(self.active_groups[group] - self.unsupported_ticks.keys())
             self.active_groups[group] = set()
             retiring[group] = self.tasks.pop(group)
             retiring[group].cancel()
@@ -1577,7 +1764,7 @@ class PublicMarketHub(MarketService):
             old = self.active_groups[group]
             current = old & monitored
             removed = old - current
-            removed_any = removed_any or bool(removed)
+            repack |= bool(removed - self.unsupported_ticks.keys())
             self.active_groups[group] = current
             ws = self.sockets.get(group)
             if removed and ws is not None:
@@ -1592,7 +1779,7 @@ class PublicMarketHub(MarketService):
         # Retain the fullest sockets and move only excess fragments; unaffected
         # subscriptions keep their connection and complete book baseline.
         minimum_groups = (len(monitored) + 199) // 200
-        if removed_any and len(self.active_groups) > minimum_groups:
+        if repack and len(self.active_groups) > minimum_groups:
             ordered = sorted(self.active_groups, key=lambda g: (-len(self.active_groups[g]), g))
             protected_groups = {g for g in ordered if self.active_groups[g] & protected_ids}
             retained = [g for g in ordered if g in protected_groups]
@@ -1680,16 +1867,16 @@ class PublicMarketHub(MarketService):
                         source is not None
                         and source.ready
                         and not book_ready(tid)
+                        and source.timestamp >= service._availability_timestamp_floor.get(tid, 0)
                         and tid not in service._availability_fresh_pending
                     ):
                         # Copy values, including the original venue timestamp;
                         # no Book or TEST consumption object is shared.
-                        service.runtime.book(
-                            tid,
-                            list(source.bid.external.items()),
-                            list(source.ask.external.items()),
-                            source.timestamp,
-                        )
+                        bids = list(source.bid.external.items())
+                        asks = list(source.ask.external.items())
+                        if service._snapshot_matches_tick(tid, bids, asks):
+                            service.runtime.book(tid, bids, asks, source.timestamp)
+                            service._availability_timestamp_floor.pop(tid, None)
                 service.runtime.release_unmonitored()
             except Exception as exc:
                 self.consumer_error(service, exc)
@@ -1744,7 +1931,13 @@ class PublicMarketHub(MarketService):
                 monitored = service.runtime.monitored
                 unavailable = getattr(service.runtime, "market_availability", {})
                 if type(monitored) is set and type(unavailable) is dict:
-                    return {tid for tid in allowed if tid in monitored and tid not in unavailable}
+                    return {
+                        tid
+                        for tid in allowed
+                        if tid in monitored
+                        and tid not in unavailable
+                        and tid not in service.unsupported_ticks
+                    }
             except Exception:
                 pass  # The original path below owns error reporting.
         return allowed & self.consumer_subscription_ids(service)
@@ -1754,6 +1947,8 @@ class PublicMarketHub(MarketService):
             return
         allowed = set(allowed)
         kind = msg.get("event_type")
+        if self.unsupported_ticks and kind != "tick_size_change":
+            allowed.difference_update(self.unsupported_ticks)
         ts = int(msg.get("timestamp", 0)) * 1_000_000
         if kind == "book":
             tid = msg.get("asset_id")
@@ -1771,6 +1966,8 @@ class PublicMarketHub(MarketService):
                 if _prepared is not None
                 else [(micros(x["price"]), micros(x["size"])) for x in msg["asks"]]
             )
+            if not self._snapshot_matches_tick(tid, bids, asks):
+                return
             if not self.runtime.books[tid].snapshot(bids, asks, ts):
                 return
             self._availability_timestamp_floor.pop(tid, None)
@@ -1798,21 +1995,25 @@ class PublicMarketHub(MarketService):
             tid = msg.get("asset_id")
             if tid not in allowed or msg.get("market") != self.runtime.tokens[tid].condition_id:
                 return
-            tick = micros(msg["new_tick_size"])
-            if tick <= 0:
-                raise ValueError("无效 tick 变更")
-            self._tick_versions[tid] = self._tick_versions.get(tid, 0) + 1
+            tick = self._new_tick(self.runtime.tokens[tid], msg, ts)
+            if tick is None:
+                return
+            if tick not in SUPPORTED_CLOB_TICKS:
+                self.unsupported_ticks[tid] = tick
+            else:
+                self.unsupported_ticks.pop(tid, None)
             self.runtime.tokens[tid] = replace(self.runtime.tokens[tid], tick=tick)
-            self.runtime.disconnect([tid])
+            self._reset_tick_book(tid, tick, ts)
         for service in tuple(self.services):
             if service.closed:
                 continue
             try:
-                self._deliver_message(service, msg, allowed, _prepared)
-            except ConnectionError:
-                if kind != "tick_size_change":
-                    self.consumer_error(service, ConnectionError("消费者行情处理失败"))
+                if kind == "tick_size_change" and tid in service.unsupported_ticks:
+                    if tid in service.runtime.tokens:
+                        service.message(msg, {tid})
+                else:
+                    self._deliver_message(service, msg, allowed, _prepared)
             except Exception as exc:
                 self.consumer_error(service, exc)
         if kind == "tick_size_change":
-            raise ConnectionError("tick 变化，需要新完整盘口")
+            return tid

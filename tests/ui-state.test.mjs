@@ -656,3 +656,32 @@ test('wallet import submits a blank address for Safe discovery and rejects malfo
   }
  }
 });
+
+test('sold residual rights have a separate group with exact share count and cost', () => {
+  const page = pageHarness();
+  seedTestDashboard(page);
+  const tail = {...normalPosition('tail'), belowSellMinimumAfterExit:true, quantity:'0.000001', remainingCost:'0.000001'};
+  const dashboard = costBasisDashboard([tail, normalPosition(1)]);
+  Object.assign(dashboard.portfolio, {residualCount:1, residualCost:'0.000001'});
+  page.context.applyDashboardForTest(dashboard);
+  const markup = page.element('#positions').innerHTML;
+  assert.ok(markup.indexOf('NORMAL_1') < markup.indexOf('已卖出后的尾仓'));
+  assert.ok(markup.indexOf('已卖出后的尾仓') < markup.indexOf('NORMAL_tail'));
+  assert.match(markup, /0\.000001U/);
+  assert.match(markup, /低于最小卖单份额/);
+  assert.match(page.element('#position-count').textContent, /尾仓 1 笔，剩余成本 0\.000001U/);
+});
+
+test('redemption details distinguish verified losses from small positive receivables', () => {
+  const page = pageHarness();
+  seedTestDashboard(page);
+  page.context.applyDashboardForTest(costBasisDashboard([], {redemptions:[
+    {condition_id:'cond1', state:'CREDITED', amount:0, zero_payout_block:'0x50'},
+    {condition_id:'cond2', state:'DEFERRED_SMALL', amount:99},
+    {condition_id:'cond3', state:'DEFERRED_SMALL', amount:0},
+  ]}));
+  const status = page.element('#redemption-status').textContent;
+  assert.match(status, /零回款已核销/);
+  assert.match(status, /小额应收 0.000099U/);
+  assert.match(status, /小额应收 低于 0.000001U/);
+});

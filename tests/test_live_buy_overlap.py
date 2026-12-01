@@ -93,6 +93,7 @@ def test_wallet_and_sign_overlap_and_account_check_starts_after_both(tmp_path):
     "wallet,account,paused,account_ran",
     [
         (ValueError("approval missing"), True, True, False),
+        (TimeoutError("read timeout"), True, False, False),
         (None, False, False, True),
         (None, ConnectionError("open orders unavailable"), True, True),
     ],
@@ -112,6 +113,9 @@ def test_any_failed_check_blocks_post(tmp_path, wallet, account, paused, account
             assert runtime.held_cash() == 0
             if paused:
                 assert runtime.status == "PAUSED"
+            elif isinstance(wallet, TimeoutError):
+                assert runtime.status == "RUNNING"
+                assert not client.ready and client._wallet_read_pending
             if isinstance(account, BaseException):
                 assert client.ready is False and client.open_orders_clear is False
             kinds = [type(event).__name__ for _, event in runtime.store.events()]

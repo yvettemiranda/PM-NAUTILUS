@@ -104,3 +104,23 @@ def test_condition_inventory_missing_or_invalid_chain_result_fails_closed():
     assert not condition_inventory_matches(("yes-token",), {"yes-token": 0}, {})
     assert not condition_inventory_matches(pair, {"yes-token": True, "no-token": 0}, {})
     assert not condition_inventory_matches(pair, {"yes-token": 0, "no-token": -1}, {})
+
+
+def test_open_order_read_distinguishes_temporary_http_from_invalid_credentials():
+    import httpx
+    from py_clob_client_v2.exceptions import PolyApiException
+
+    class Unavailable:
+        def __init__(self, status):
+            self.status = status
+
+        def get_open_orders(self):
+            raise PolyApiException(httpx.Response(self.status, text="private response"))
+
+    for status, expected in (
+        (502, "OPEN_ORDER_READ_UNAVAILABLE"),
+        (401, "OPEN_ORDER_LOOKUP_FAILED"),
+    ):
+        audit = asyncio.run(audit_open_orders(Unavailable(status), {}))
+        assert not audit.ok and audit.error == expected
+        assert "private" not in repr(audit)

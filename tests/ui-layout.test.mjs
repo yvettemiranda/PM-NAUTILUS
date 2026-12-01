@@ -240,6 +240,17 @@ test('actual SVG preserves an unknown interval as a gap instead of connecting it
   assert.equal(page.ui.performance.points, points);
 });
 
+test('a trailing valuation gap keeps the observed point at its original time', () => {
+  const point = sample(0, '-2', {incomplete:true, sampledFrom:BASE - HOUR, sampledThrough:BASE + HOUR});
+  const page = chartPage({generation:'g', points:[point]});
+  assert.equal(view(page).from, BASE - HOUR);
+  assert.equal(view(page).to, BASE + HOUR);
+  assert.equal(svgNodes(page, 'curve-point')[0].attributes.cx, '362');
+  assert.equal(svgNodes(page, 'curve-line').length, 0);
+  assert.match(page.element('#curve-status').textContent, /有效观测.*-2\.00U/);
+  assert.match(page.element('#curve-note').textContent, /缺少完整估值/);
+});
+
 test('locked, stale and mismatched LIVE views cannot render cached performance history', () => {
   for (const fault of ['locked', 'stale', 'wrong-mode']) {
     const page = chartPage();

@@ -140,6 +140,8 @@ def test_exception_after_post_boundary_keeps_unknown_outcome(tmp_path):
             intent = runtime.store.intent(oid)
             assert intent["venue_id"] == "venue-unknown"
             assert intent["terminal"] is False
+            assert runtime.store.intent(oid)["submit_unknown"] is True
+            assert oid in client._unknown_submits
             assert runtime.held_cash() == 1_000_000
             assert runtime.active_intents("e1")
             assert runtime.status == "PAUSED"

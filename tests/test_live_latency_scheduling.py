@@ -40,7 +40,7 @@ def test_buy_account_lookup_failure_never_posts_and_invalidates_gates(tmp_path, 
             )
             await flush()
             client._http_client.post_order.assert_not_called()
-            assert runtime.status == "PAUSED"
+            assert runtime.status == "RUNNING"
             assert client.ready is False and client.open_orders_clear is False
             assert runtime.store.intent(oid)["terminal"]
             assert runtime.held_cash() == 0

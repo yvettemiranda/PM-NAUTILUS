@@ -47,8 +47,9 @@ from nautilus_trader.model.objects import Money, AccountBalance
 
 from .config import SCALE, micros
 from .execution import TestExecution
-from .live_account_guard import audit_open_orders, condition_inventory_matches
+from .live_account_guard import audit_open_orders, condition_inventory_matches, transient_read_error
 from .native import price, quantity, instrument_id
+from .position_custody import unburned_rights
 from .order_terms import (
     MIN_MARKETABLE_BUY_NOTIONAL,
     OrderTermsError,
@@ -290,6 +291,29 @@ class _StaleBuyPlan(ValueError):
     """A locally obsolete BUY, safe to release only before the first possible POST."""
 
 
+class _ReadUnavailable(ValueError):
+    """Only verified reads failed; a new POST must wait for reconciliation."""
+
+
+def _invalidate_account_check(client):
+    client.ready = client.open_orders_clear = False
+    client._account_check_epoch = getattr(client, "_account_check_epoch", 0) + 1
+
+
+def _hold_read_gate(client):
+    _invalidate_account_check(client)
+    client._read_outage = True
+    client.owner.store.put("live_error", "账户只读核对暂时不可用，等待重新核对")
+
+
+def _unconfirmed_submits(client):
+    for oid in tuple(getattr(client, "_unknown_submits", ())):
+        intent = client.owner.store.intent(oid)
+        if intent and intent.get("terminal"):
+            client._unknown_submits.discard(oid)
+    return bool(getattr(client, "_unknown_submits", ()))
+
+
 class _PostStateChanged(ValueError):
     """A retry was stopped after an earlier POST may already have reached the venue."""
 
@@ -365,6 +389,17 @@ class LiveExecution(PolymarketExecutionClient):
         self.ready = False
         self.open_orders_clear = False
         self.reconciliation_task = None
+        self._read_outage = False
+        self._deferred_events = set()
+        self._account_check_epoch = 0
+        self._wallet_read_pending = False
+        self._custody_rechecks = {}
+        self._metadata_rechecks = set()
+        self._unknown_submits = {
+            oid
+            for oid, intent in owner.store.intents(active_only=True).items()
+            if intent.get("submit_unknown")
+        }
         self._ledger_gate = _LedgerGate()
         self._ledger_validation = None
         self._ledger_ok = False
@@ -667,6 +702,13 @@ class LiveExecution(PolymarketExecutionClient):
             self._submitting.pop(oid, None)
             self._post_possible.discard(oid)
 
+    def defer_until_reconciled(self, event_id):
+        if self.ready or not (self._account_check_epoch or self._unknown_submits):
+            return False
+        # Record the Event only; a recovered feed must arbitrate its current book.
+        self._deferred_events.add(event_id)
+        return True
+
     def _mark_submit_stage(self, order, stage):
         timing = self._submit_timings.get(str(order.client_order_id))
         if timing is not None:
@@ -683,15 +725,19 @@ class LiveExecution(PolymarketExecutionClient):
         oid = str(order.client_order_id)
         intent = r.store.intent(oid)
         if (
-            isinstance(exc, (MarketUnavailable, _StaleBuyPlan))
+            isinstance(exc, (MarketUnavailable, _StaleBuyPlan, _ReadUnavailable))
             or isinstance(exc, StoragePressure)
             and order.side == OrderSide.BUY
         ) and oid not in self._post_possible:
             # A known local deferral is not an account failure. Only a proven
             # unposted order can be released; other markets' exits remain supervised.
             if intent and not intent.get("terminal"):
+                if isinstance(exc, _ReadUnavailable):
+                    self._deferred_events.add(intent["event_id"])
                 reason = (
-                    "行情已变化：旧买单未提交，等待按最新行情重新评估"
+                    "账户核对暂时不可用：此订单尚未向交易所提交"
+                    if isinstance(exc, _ReadUnavailable)
+                    else "行情已变化：旧买单未提交，等待按最新行情重新评估"
                     if isinstance(exc, _StaleBuyPlan)
                     else "市场暂不可交易：此订单尚未向交易所提交"
                     if isinstance(exc, MarketUnavailable)
@@ -709,12 +755,15 @@ class LiveExecution(PolymarketExecutionClient):
                 if isinstance(exc, _StaleBuyPlan):
                     self._queue_stale_buy_refresh(oid, intent)
             return
-        self.ready = False
-        self.open_orders_clear = False
+        if intent and not intent.get("terminal") and oid in self._post_possible:
+            # An in-flight worker can complete after the awaiting task fails.
+            self._pause_unknown_submit(oid, f"订单 {oid} 结果未确认：{type(exc).__name__}")
+            return
+        _invalidate_account_check(self)
         # A failed submit must stop new buys without issuing cancel requests for
         # other in-flight orders whose venue outcome still needs reconciliation.
         r.store.put("status", "PAUSED")
-        if intent and not intent.get("terminal") and oid not in self._post_possible:
+        if intent and not intent.get("terminal"):
             reason = f"未向交易所提交：{type(exc).__name__}"
             was_submitted = self._submitting.get(oid) if submitted is None else submitted
             if was_submitted:
@@ -728,10 +777,6 @@ class LiveExecution(PolymarketExecutionClient):
             else:
                 self.deny(order, reason)
             r.store.put("live_error", f"订单 {oid} 提交前失败：{type(exc).__name__}")
-        elif intent and not intent.get("terminal"):
-            # An in-flight worker can complete after the awaiting task fails.
-            # Never release this reservation or resubmit the order automatically.
-            r.store.put("live_error", f"订单 {oid} 结果未确认：{type(exc).__name__}")
 
     def _queue_stale_buy_refresh(self, oid, intent):
         """One prompt full reevaluation per Event/5s; never an in-place reprice."""
@@ -885,9 +930,16 @@ class LiveExecution(PolymarketExecutionClient):
             # too, including a later runtime metadata rollback.
             for token_id in known_ids:
                 self._sdk_terms.pop(token_id, None)
-            info = await asyncio.to_thread(
-                self._http_client.get_clob_market_info, token.condition_id
-            )
+            try:
+                info = await asyncio.to_thread(
+                    self._http_client.get_clob_market_info, token.condition_id
+                )
+            except Exception as exc:
+                if not transient_read_error(exc):
+                    raise
+                self._metadata_rechecks.add(token.token_id)
+                _hold_read_gate(self)
+                raise _ReadUnavailable("市场签名参数查询暂时不可用") from exc
             if not isinstance(info, dict) or type(info.get("nr", False)) is not bool:
                 raise OrderTermsError("官方市场签名档位核对结果无效")
             try:
@@ -1025,6 +1077,13 @@ class LiveExecution(PolymarketExecutionClient):
         )
         self._mark_submit_stage(o, "preparation_ms")
         if isinstance(wallet_result, BaseException):
+            self._wallet_read_pending = True
+            if transient_read_error(wallet_result) and (
+                not isinstance(signed, BaseException) or isinstance(signed, _ReadUnavailable)
+            ):
+                _hold_read_gate(self)
+                raise _ReadUnavailable from wallet_result
+            _invalidate_account_check(self)
             r.store.put("status", "PAUSED")
             r.store.put(
                 "live_error", f"买入前钱包/赎回授权核对失败：{type(wallet_result).__name__}"
@@ -1108,6 +1167,8 @@ class LiveExecution(PolymarketExecutionClient):
         # pre-POST gate while letting current quotes and confirmed fills arrive.
         await self._await_ledger_validation()
         if not self.ready:
+            if getattr(self, "_read_outage", False):
+                raise _ReadUnavailable("等待账户重新核对")
             raise ValueError("LIVE账本/账户核对未完成，不能提交订单")
         r = self.owner
         i = r.store.intent(order.client_order_id)
@@ -1135,6 +1196,8 @@ class LiveExecution(PolymarketExecutionClient):
         r = self.owner
         i = r.store.intent(client_order_id)
         o = self._cache.order(ClientOrderId(str(client_order_id)))
+        if not self.ready and getattr(self, "_read_outage", False):
+            raise _ReadUnavailable("等待账户重新核对")
         if (
             not self.ready
             or not i
@@ -1214,10 +1277,21 @@ class LiveExecution(PolymarketExecutionClient):
         super()._handle_unknown_submit_result(
             order, expected_venue_order_id, reason, base_quantity=base_quantity
         )
-        self.ready = False
-        self.open_orders_clear = False
-        self.owner.store.put("status", "PAUSED")
-        self.owner.store.put("live_error", f"订单 {order.client_order_id} 结果未确认")
+        self._pause_unknown_submit(
+            str(order.client_order_id), f"订单 {order.client_order_id} 结果未确认"
+        )
+
+    def _pause_unknown_submit(self, oid, message):
+        _invalidate_account_check(self)
+        store = self.owner.store
+        with store.transaction():
+            intent = store.intent(oid)
+            if intent and not intent.get("terminal"):
+                self._unknown_submits.add(oid)
+                intent["submit_unknown"] = True
+                store.save_intent(oid, intent)
+            store.put("status", "PAUSED")
+            store.put("live_error", message)
 
     async def _update_account_state(self):
         confirmed_claims = {
@@ -1249,7 +1323,11 @@ class LiveExecution(PolymarketExecutionClient):
             self._http_client, lambda: self.owner.store.intents(active_only=True)
         )
         self.open_orders_clear = audit.ok
+        if audit.error == "OPEN_ORDER_READ_UNAVAILABLE":
+            _hold_read_gate(self)
+            raise _ReadUnavailable("开放订单查询暂时不可用")
         if not audit.ok:
+            _invalidate_account_check(self)
             self.owner.pause()
             self.owner.store.put(
                 "live_error",
@@ -1260,8 +1338,7 @@ class LiveExecution(PolymarketExecutionClient):
     async def _check_buy_account(self, token):
         condition_ids = self.owner.condition_token_ids(token.condition_id)
         if self.wallet is None or len(condition_ids) != 2:
-            self.ready = False
-            self.open_orders_clear = False
+            _invalidate_account_check(self)
             self.owner.pause()
             self.owner.store.put("live_error", "同Condition实际份额与程序持仓不一致")
             return False
@@ -1273,24 +1350,34 @@ class LiveExecution(PolymarketExecutionClient):
             asyncio.to_thread(self.wallet.token_balances, condition_ids),
             return_exceptions=True,
         )
+        if clear is False:
+            return False  # A confirmed account anomaly takes priority over a failed read.
+        if isinstance(clear, BaseException) and not (
+            isinstance(clear, _ReadUnavailable) or transient_read_error(clear)
+        ):
+            raise clear
         if isinstance(actual, BaseException):
-            actual = {}
-        if isinstance(clear, BaseException):
-            raise clear  # The submit failure handler invalidates both readiness gates.
-        if clear is not True:
-            return False
-        own = {}
+            if transient_read_error(actual):
+                self._custody_rechecks[token.condition_id] = token
+                _hold_read_gate(self)
+                raise _ReadUnavailable("同Condition份额查询暂时不可用") from actual
+            actual = {}  # An unclassified or malformed response remains a hard failure.
+        claim = self.owner.business.get("claims", {}).get(token.condition_id)
+        own = dict(unburned_rights(claim))
         for cycle in self.owner.business["cycles"].values():
             held = self.owner.tokens.get(cycle["token_id"])
             if held and held.condition_id == token.condition_id:
                 own[held.token_id] = own.get(held.token_id, 0) + cycle["quantity"]
         if not condition_inventory_matches(condition_ids, actual, own):
-            self.ready = False
-            self.open_orders_clear = False
+            _invalidate_account_check(self)
+            self._custody_rechecks[token.condition_id] = token
             self.owner.pause()
             self.owner.store.put("live_error", "同Condition实际份额与程序持仓不一致")
             return False
-        return True
+        if isinstance(clear, BaseException):
+            _hold_read_gate(self)
+            raise _ReadUnavailable("开放订单查询暂时不可用") from clear
+        return clear is True
 
     async def _sync_owned(self):
         r = self.owner
@@ -1360,7 +1447,7 @@ class LiveExecution(PolymarketExecutionClient):
         # unrelated lookup failed. The round still fails closed for all new BUYs.
         await asyncio.sleep(0)
         if errors:
-            raise errors[0]
+            raise next((exc for exc in errors if not transient_read_error(exc)), errors[0])
         await self._update_account_state()
 
     def _apply_owned_order_result(self, oid, venue, result):
@@ -1541,13 +1628,14 @@ class LiveExecution(PolymarketExecutionClient):
         ok = await self.owner.native.execution.reconcile_execution_state(timeout_secs=60)
         if not ok or not (await self._validate_ledger())["ok"]:
             raise ValueError("LIVE原生执行核对失败")
-        await self._check_open_orders()
+        if not await self._check_open_orders():
+            raise ValueError("LIVE账户开放挂单核对未通过")
         if not self._ledger_ok:
             raise ValueError("LIVE账本校验未通过")
         # The native mass-status batch reads custody alongside sync_owned. Recheck
         # the final recovered quantities before publishing readiness.
         await self.generate_position_status_reports(None)
-        self.ready = True
+        self.ready = not _unconfirmed_submits(self)
         self.reconciliation_task = asyncio.create_task(self.maintain())
 
     async def _validate_ledger(self):
@@ -1570,8 +1658,7 @@ class LiveExecution(PolymarketExecutionClient):
 
     def _invalidate_ledger(self):
         self._ledger_ok = False
-        self.ready = False
-        self.open_orders_clear = False
+        _invalidate_account_check(self)
         if not self.owner.store._closed:
             # Stop new intentions without canceling unrelated venue orders.
             self.owner.store.put("status", "PAUSED")
@@ -1587,26 +1674,58 @@ class LiveExecution(PolymarketExecutionClient):
             # round. One consumer coalesces bursts without concurrent REST syncs.
             self._reconcile_requested.clear()
             failed = False
+            epoch = getattr(self, "_account_check_epoch", 0)
             try:
                 await self.sync_owned()
                 await self.generate_position_status_reports(None)
                 if not (await self._validate_ledger())["ok"]:
                     raise ValueError("LIVE账本校验未通过")
-                await self._check_open_orders()
+                custody_ok = True
+                for condition, token in tuple(getattr(self, "_custody_rechecks", {}).items()):
+                    if await self._check_buy_account(token):
+                        if epoch == self._account_check_epoch:
+                            self._custody_rechecks.pop(condition, None)
+                    else:
+                        custody_ok = False
+                        break
+                if custody_ok:
+                    await self._check_open_orders()
+                if self.open_orders_clear and custody_ok:
+                    if getattr(self, "_wallet_read_pending", False):
+                        await asyncio.to_thread(self.wallet.buy_preflight)
+                    for tid in tuple(getattr(self, "_metadata_rechecks", ())):
+                        if token := self.owner.tokens.get(tid):
+                            await self._ensure_signing_metadata(token)
+                        self._metadata_rechecks.discard(tid)
                 # A concurrent API validation can fail during this network await.
                 # Its failed result must not be overwritten by this older round.
                 if not self._ledger_ok:
                     raise ValueError("LIVE账本校验未通过")
-                self.ready = True
-                if self.open_orders_clear:
+                if (
+                    not custody_ok
+                    or not self.open_orders_clear
+                    or epoch != getattr(self, "_account_check_epoch", 0)
+                    or _unconfirmed_submits(self)
+                ):
+                    self.ready = False
+                else:
+                    self._read_outage = self._wallet_read_pending = False
+                    self.ready = True
                     self.owner.store.put("live_error", None)
-                self.owner.drain()
+                    if getattr(self, "_deferred_events", None):
+                        self.owner.dirty.update(self._deferred_events)
+                        self._deferred_events.clear()
+                    self.owner.drain()
             except Exception as exc:
                 failed = True
                 self.ready = False
                 self.open_orders_clear = False
-                self.owner.pause()
-                self.owner.store.put("live_error", type(exc).__name__)
+                if transient_read_error(exc) or isinstance(exc, _ReadUnavailable):
+                    _hold_read_gate(self)
+                else:
+                    self._read_outage = False
+                    self.owner.pause()
+                    self.owner.store.put("live_error", type(exc).__name__)
             if failed:
                 await asyncio.sleep(5)
             else:

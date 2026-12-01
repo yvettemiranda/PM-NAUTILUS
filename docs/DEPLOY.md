@@ -12,7 +12,7 @@
 | TEST 录制 | Compose 的独立 `test-recordings` 卷，容器内为 `/recordings/segments` |
 | 版本 | `.env` 中的 `PM_GIT_REVISION`（完整 SHA），镜像标签同名 |
 | 健康接口 | `curl -H 'Host: localhost' http://127.0.0.1:8765/api/health`（无需登录） |
-| 部署备份 | `/var/lib/pm-nautilus-deploy/`（部署脚本自动生成，保留最近 5 份） |
+| 部署备份 | `/var/lib/pm-nautilus-deploy/`（部署脚本自动生成，本项目保留历次备份） |
 | 服务器外备份 | 未启用（COS 未开通）；可选方案见第 3.2 节 |
 | 手动快照 | 轻量应用服务器实例的「快照」标签可查可用恢复点。部署使用的停机备份及历史快照记录见 [HANDOFF](../HANDOFF.md)。 |
 
@@ -25,7 +25,7 @@
 ```sh
 cd /opt/pm-nautilus
 sudo git -c safe.directory=/opt/pm-nautilus fetch -q origin
-sudo deploy/deploy.sh <完整的 40 位提交 SHA>
+sudo env PM_KEEP_BACKUPS=2147483646 deploy/deploy.sh <完整的 40 位提交 SHA>
 ```
 
 部署期间（约 3—5 分钟）不要在网页上启用 LIVE、解锁钱包或切换模式；脚本会在停机前最后一步再查一次，但不能完全排除这段时间里的网页操作。同一时间只允许一个部署，重复运行会被拒绝。
@@ -45,14 +45,14 @@ sudo deploy/deploy.sh <完整的 40 位提交 SHA>
 
 任何一步失败都会立即停下，并打印对应的回滚命令。脚本不会启用 LIVE、解锁钱包，也不会启动原本暂停的账户。每次的状态记录（`accounts-before`、`accounts-restarted`、`accounts-after`）保存在对应备份目录里。
 
-可选环境变量：`PM_APP_DIR`、`PM_BACKUP_ROOT`、`PM_KEEP_BACKUPS`（默认 5）、`PM_HEALTH_TIMEOUT`、`PM_MARKET_TIMEOUT`、`PM_COMPOSE_FILES`（默认 `compose.yaml`，以空格分隔多个文件）。
+可选环境变量：`PM_APP_DIR`、`PM_BACKUP_ROOT`、`PM_KEEP_BACKUPS`（脚本默认 5，本项目每次部署或回滚显式传 `2147483646`，保留所有历史备份）、`PM_HEALTH_TIMEOUT`、`PM_MARKET_TIMEOUT`、`PM_COMPOSE_FILES`（默认 `compose.yaml`，以空格分隔多个文件）。
 
 ### 从十账户版本升级
 
 TEST 2–10 须暂停且没有持仓、待处理订单、未完成的结算或账本恢复事项。保持旧应用运行以完成升级预检。旧部署脚本只接受升级前后账户数相同，首次升级从已验证的目标提交取新版脚本，在原程序目录运行。下面的临时副本属于 root 且在命令结束后删除。用实际已验证的完整 SHA 替换示例占位符。
 
 ```sh
-sudo env PM_KEEP_BACKUPS=1000 bash -s -- 'REPLACE_WITH_VERIFIED_FULL_SHA' <<'SCRIPT'
+sudo env PM_KEEP_BACKUPS=2147483646 bash -s -- 'REPLACE_WITH_VERIFIED_FULL_SHA' <<'SCRIPT'
 set -euo pipefail
 cd /opt/pm-nautilus
 [[ "$1" =~ ^[0-9a-f]{40}$ ]]
@@ -73,7 +73,7 @@ SCRIPT
 
 ### 3.1 部署时自动备份
 
-由第 2 节的部署脚本在停机状态下完整复制，是每次升级前的一致性快照，保留最近 5 份。它和账本在同一块盘上，只能防止升级出错，防不了服务器损坏。
+由第 2 节的部署脚本在停机状态下完整复制，形成每次升级前的一致性快照。按第 2 节命令启动以保留历次备份。它和账本在同一块盘上，只能防止升级出错，防不了服务器损坏。
 
 TEST 1 录制卷在应用升级及普通 Compose 停机间保留。录制文件由回测页按日导出，写入上限和释放空间流程见 [TEST 1 持续录制](BACKTEST.md#test-1-持续录制)。换服务器前单独转移录制文件。保留该卷时使用普通 `docker compose stop`，并避免带 `--volumes` 的清理命令。
 
@@ -83,7 +83,7 @@ TEST 1 录制卷在应用升级及普通 Compose 停机间保留。录制文件�
 
 一次性设置：
 
-1. **COS 存储桶**：在腾讯云控制台新建私有存储桶，建议选和服务器不同的地域（如香港），开启服务端加密；再加一条生命周期规则，30 天后自动删除旧备份。
+1. **COS 存储桶**：在腾讯云控制台新建私有存储桶，建议选和服务器不同的地域（如香港），开启服务端加密；保留全部历史备份时，保留策略应覆盖已有对象与后续写入的备份。
 2. **子账号密钥**：在访问管理（CAM）新建子用户，只授予该存储桶的上传权限（`cos:PutObject` 及分块上传相关权限），生成 SecretId/SecretKey。不要使用主账号密钥。
 3. **服务器上安装**（密钥只写入服务器上的配置文件，不发到聊天或 GitHub）：
 
@@ -118,19 +118,21 @@ COS 每日备份和网页 `.pmnb` 都是在程序运行时做的，PAUSE 期间�
 
 ## 4. 回滚
 
-部署脚本失败时会打印回滚命令。新版本已经正常运行之后想回到旧版本：
+回滚时采用脚本提示的旧提交，使用与部署相同的备份保留设置。
 
 ```sh
-sudo deploy/deploy.sh <旧版本 SHA>   # 会再做一次停机备份
+sudo env PM_KEEP_BACKUPS=2147483646 deploy/deploy.sh <旧版本完整 SHA>   # 会再做一次停机备份
 ```
 
 旧镜像还在本机，构建很快。注意旧版本不一定能读取新版本写过的账本（例如业务账本 v2 格式迁移之后，不认识 v2 的旧版本不能直接打开）。有真实交易之后，禁止用旧 LIVE 账本覆盖当前账本再启动，必须先和真实回报核对。
+
+对已有 LIVE 历史的环境，先在隔离副本上验证目标版本能读取微额待赎回记录、本地零回款凭证及其尚未销毁的链上份额。旧版可能无法据此正确核对钱包。若恢复仅为回滚代码，保留已有账本和交易之后产生的全部记录。[LIVE 结算说明](LIVE_READINESS.md#结算费用与微额应收)
 
 ## 5. 换服务器迁移
 
 1. 新服务器按第 6 节准备 Docker、源码和数据目录。恢复备份前，先停在构建和首次启动步骤之前。
 2. 旧服务器：确认没有在途订单，执行 `sudo docker compose --env-file .env -f compose.yaml stop`，并确认开机单元不会再把它拉起来。
-3. 旧服务器：完整打包停机状态的 `runtime/server` 和 `.env`，传到新服务器。如需加密，用 `tar -czf - runtime/server .env | age -p > state.tgz.age`；有 LIVE 记录时，还可以用镜像里的 `pm-nautilus-final-export` 导出最终 `.pmnb`。
+3. 旧服务器：完整打包停机状态的 `runtime/server` 和 `.env`，传到新服务器。如需加密，用 `tar -czf - runtime/server .env | age -p > state.tgz.age`；有 LIVE 记录时，还可以用镜像里的 `pm-nautilus-final-export` 导出最终 `.pmnb`。独立 `test-recordings` 卷须另行转移，逐段核对封存文件和原服务器 SHA-256。
 4. 新服务器：解压到停止状态的程序目录，执行 `sudo chown -R 10001:10001 runtime/server`，`.env` 权限设为 0600。按新域名或 IP 修改 `PM_ALLOWED_HOSTS`，并确认 HTTPS 反代配置。
 5. 新服务器按[构建和首次启动](#构建和首次启动)启动，保留 `import_public_profile=0`。对照迁移备份核对健康状态、全部既有账本、账户设置、历史及运行模式。已配置的 LIVE 钱包保持锁定，需在网页解锁并重新检查，再手动启用。
 6. 确认旧服务器不会再运行同一个钱包之后，才在新服务器上启用 LIVE。两台服务器不能同时管理同一个钱包。
@@ -197,12 +199,14 @@ HTTPS：参照 `deploy/nginx.conf.example` 配一个独立虚拟主机，反代�
 
 日常的钱包操作都在 HTTPS 网页的 LIVE 页完成，不需要 `compose.live.yaml` 或 `deploy/live-secrets.py`（那是旧式手工接入路径，不能和网页钱包同时启用）。默认 `PM_LIVE_ENABLED=false`，开机不会自动连接钱包。
 
+`PM_MIN_LIVE_REDEEM_MICROS` 按微 pUSD 设置 LIVE 正回款的赎回门槛，默认 `50000`（0.05U）。低于门槛的未签名回款继续列为应收。设为 `0` 时，从 1 微 pUSD 起可继续处理。该项仅影响 LIVE，升级时保留现有 `.env` 和账本。
+
 ### 7.1 用户在网页上的顺序
 
 1. 切到 LIVE，查看并保存 LIVE 规则（和 TEST 规则相互独立）。
 2. 导入 12 个助记词或私钥，设置至少 12 个字符的解锁密码。资金地址可以留空让程序查找已有 Safe，也可以手动填写；请亲自核对页面显示的签名地址（signer）和资金地址（funder）。秘密只在这个 HTTPS 页面输入，不要发到聊天或 GitHub，也不要截图。
 3. 点“检查账户”：程序会核对钱包类型、余额和授权、手续费余额、赎回授权、现有挂单和持仓，并从服务器的出口 IP 查询地区限制。缺少交易授权时，按官方流程完成。“授权赎回”是一笔真实的链上交易，需要你确认。
-4. 暂停全部 TEST 后，再点“启用实盘”，启用后状态为 LIVE / PAUSED；之后只有你点 ▶ 才会开始买入。PAUSE 只停止新的买入，已有仓位的卖出、止损和赎回仍会继续。
+4. 暂停 TEST 1 后，再点“启用实盘”，启用后状态为 LIVE / PAUSED；之后只有你点 ▶ 才会开始买入。PAUSE 只停止新的买入，已有仓位的卖出、止损和赎回仍会继续。
 
 重启后钱包会显示 LOCKED，需要解锁、重新检查、明确启用。解锁密码丢失无法从 GitHub 找回，请保管好原钱包的恢复方式，以及网页导出的 `.pmnb` 加密备份。
 

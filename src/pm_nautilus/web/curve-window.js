@@ -4,8 +4,8 @@ export function curveTimeBounds(points) {
   let from = Infinity, to = -Infinity;
   for (const point of points) {
     if (!Number.isFinite(point?.at)) continue;
-    from = Math.min(from, point.at);
-    to = Math.max(to, point.at);
+    from = Math.min(from, point.at, Number.isFinite(point.sampledFrom) ? point.sampledFrom : point.at);
+    to = Math.max(to, point.at, Number.isFinite(point.sampledThrough) ? point.sampledThrough : point.at);
   }
   return from === Infinity ? null : { from, to };
 }

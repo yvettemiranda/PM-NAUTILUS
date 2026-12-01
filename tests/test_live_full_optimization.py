@@ -20,9 +20,10 @@ from py_clob_client_v2.order_builder.builder import OrderBuilder, ROUNDING_CONFI
 from py_clob_client_v2.order_utils import Side
 
 from pm_nautilus.config import SCALE
-from pm_nautilus.live import _ExactBuyOrderBuilder
+from pm_nautilus.live import LiveExecution, _ExactBuyOrderBuilder
 from pm_nautilus.native import quantity
 from pm_nautilus.order_terms import OrderTermsError, canonical_buy_taker, check_signed_buy
+from pm_nautilus.rules import Fees
 from pm_nautilus.strategy import Runtime
 
 from test_live_recovery import (
@@ -742,5 +743,125 @@ def test_precise_buy_reaches_offline_post_and_same_test_fill(tmp_path, limit, ti
                 assert simulated.validate()["ok"]
             finally:
                 simulated.close()
+
+    asyncio.run(run())
+
+
+def test_two_unit_strategy_entry_signs_sweeps_and_projects_partial_fills_like_test(tmp_path):
+    async def run():
+        async with controlled_runtime(tmp_path / "live.sqlite") as live:
+            client = live.client
+            client.generate_account_state(
+                [AccountBalance(Money(10, pUSD), Money(0, pUSD), Money(10, pUSD))],
+                [],
+                True,
+                live.now,
+            )
+            live.store.put("last_cash", 10_000_000)
+            await flush()
+            client.ready = client.open_orders_clear = True
+            t = replace(token(live), fees=Fees(True, 40_000, 1))
+            client.wallet = SimpleNamespace(buy_preflight=Mock())
+            client._check_buy_account = AsyncMock(return_value=True)
+            client._maintain_active_market = AsyncMock()
+            client._http_client = unsigned_sdk(tick="0.001", fee_rate=0.04, fee_exponent=1)
+            client._expected_venue_order_id = Mock(return_value=VenueOrderId("venue-1"))
+            client._http_client.post_order = Mock(
+                return_value={"success": True, "orderID": "venue-1"}
+            )
+            test = Runtime(tmp_path / "test.sqlite")
+            try:
+                asks = [(11_000, 5_000_000), (30_000, 10_000_000)]
+                for runtime in (live, test):
+                    runtime.update_preferences(
+                        {
+                            "orderAmount": "2",
+                            "minBuyPriceCents": "1",
+                            "maxBuyPriceCents": "3",
+                            "minBidAskRatioPercent": 50,
+                            "buyBestLevelOnly": False,
+                        }
+                    )
+                    runtime.add_tokens([t])
+                    runtime.book(t.token_id, [(5_000, 100_000_000)], asks)
+                    runtime.start()
+                    assert not runtime.store.intents()  # 0.5c / 1.1c is below the entry threshold.
+                    runtime.book(t.token_id, [(10_000, 100_000_000)], asks)
+                    runtime.drain()
+                    (intent,) = runtime.store.intents().values()
+                    assert intent["cash"] == 2_000_000 and intent["execution_limit"] == 30_000
+                await flush()
+                # Deliver the queued command through the normal LIVE signer and
+                # final POST guards, with an in-memory venue response.
+                client._submit_order.assert_awaited_once()
+                await LiveExecution._submit_order(client, client._submit_order.await_args.args[0])
+                await flush()
+                client._http_client.post_order.assert_called_once()
+                signed, order_type, post_only = client._http_client.post_order.call_args.args
+                assert order_type == "FAK" and not post_only
+                assert 1_000_000 <= signed.makerAmount <= 2_000_000
+                assert signed.takerAmount == canonical_buy_taker(signed.makerAmount, 30_000, t.tick)
+                client._http_client._post.assert_not_called()
+                venue_template = venue_trade(t)
+                for trade_id, size, price in [("first", "5", "0.011"), ("second", "10", "0.030")]:
+                    trade = msgspec.structs.replace(
+                        venue_template, id=trade_id, size=size, price=price
+                    )
+                    assert client.ingest_trade(trade)
+                    await flush()
+                for runtime in (live, test):
+                    cycle = runtime.business["cycles"][t.event_id]
+                    assert (cycle["quantity"], cycle["cost"], cycle["spent"]) == (
+                        15_000_000,
+                        368_810,
+                        368_810,
+                    )
+                    (oid,) = runtime.store.intents()
+                    assert [e.info["pm_fee"] for e in runtime.store.order_fills(oid)] == [
+                        2170,
+                        11640,
+                    ]
+                    targets = sorted(
+                        (v["price"], v["qty"]) for v in runtime.business["targets"].values()
+                    )
+                    assert targets == [(21_000, 5_000_000), (45_000, 10_000_000)]
+                    assert runtime.validate()["ok"]
+                    # New depth is available, but the bid/ask ratio is only 45%.
+                    runtime.book(t.token_id, [(9_000, 100_000_000)], [(20_000, 5_000_000)])
+                # TEST immediately knows its FAK remainder expired. LIVE releases
+                # the reservation only after the venue identifies all matched fills.
+                (live_oid,) = live.store.intents()
+                assert not live.store.intent(live_oid)["terminal"]
+                client._http_client.get_trades = Mock(return_value=[])
+                client._http_client.get_order = Mock(
+                    return_value={
+                        "id": "venue-1",
+                        "asset_id": t.token_id,
+                        "status": "CANCELED",
+                        "size_matched": "15",
+                        "associate_trades": ["first", "second"],
+                    }
+                )
+                client._update_account_state = AsyncMock()
+                await client.sync_owned()
+                await flush()
+                for runtime in (live, test):
+                    runtime.drain()
+                    assert len(runtime.store.intents()) == 1
+                    (previous,) = runtime.store.intents().values()
+                    assert previous["terminal"]
+                    # The same cycle can buy again at exactly 50%, using its unspent budget.
+                    runtime.book(t.token_id, [(10_000, 100_000_000)], [(20_000, 5_000_000)])
+                    runtime.drain()
+                    assert len(runtime.store.intents()) == 2
+                    extra = next(
+                        i
+                        for i in runtime.store.intents().values()
+                        if i["execution_limit"] == 20_000
+                    )
+                    assert extra["cash"] == 2_000_000 - 368_810
+                assert not live._test_queue_errors
+            finally:
+                test.close()
 
     asyncio.run(run())

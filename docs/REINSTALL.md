@@ -49,7 +49,7 @@ uv run --frozen pm-nautilus --offline --data-dir runtime/environment-check
 
 首次下载和加载原生依赖可能较慢；保持终端开启并等待服务显示启动完成，不要仅因短时间没有输出就判定失败。
 
-打开 http://127.0.0.1:8765 查看页面。首次使用新目录应建立十个独立 TEST，各为 PAUSED、100U、每轮 1U，LIVE 未启用。离线预览没有实时行情；检查完用 Ctrl+C 停止。准备连接公开行情时使用 `uv run --frozen pm-nautilus --data-dir runtime/local`，启动仍为 PAUSED，不自动开始正式长期测试。
+打开 http://127.0.0.1:8765 查看页面。首次使用新目录时，默认创建 TEST 1，状态为 PAUSED、初始资金 100U、每轮 1U，LIVE 未启用。离线预览没有实时行情；检查完用 Ctrl+C 停止。准备连接公开行情时使用 `uv run --frozen pm-nautilus --data-dir runtime/local`，启动仍为 PAUSED，不自动开始正式长期测试。
 
 前端是静态 HTML/CSS/JS，启动无需 Node 或前端构建。需要前端验收时安装 Node 24.20.0，然后运行：
 
@@ -64,7 +64,7 @@ node --test tests/*.test.mjs
 
 `.env`、密码、私钥、钱包/API/RPC凭据、加密凭据包、SQLite账本、runtime、日志、参考项目、虚拟机、虚拟环境以及本地 artifacts/backups 均不上传。GitHub 仓库不保存服务器正式 TEST/LIVE 账本；从仓库恢复会创建新的本地开发账本，不会复制服务器或其他电脑的成交历史。
 
-本仓库只保证项目开发材料可恢复。**若用户本次明确选择放弃旧 TEST 模拟历史，且本程序尚未产生真实 LIVE 订单、持仓或在途交易，新服务器可以从空白账本开始。**仓库中的 `config/strategy-profile.json` 是公开规则快照。要使用该快照，先确认它仍是想用的版本，再按[首次启动说明](DEPLOY.md#构建和首次启动)导入空白 TEST 1 和 LIVE，启动后分别核对已初始化账户的设置。首次创建的 TEST 2—10 会以 1 号当时的设置初始化。钱包在本程序之外已有的挂单和持仓仍须在接入时核对。
+本仓库只保证项目开发材料可恢复。**若用户本次明确选择放弃旧 TEST 模拟历史，且本程序尚未产生真实 LIVE 订单、持仓或在途交易，新服务器可以从空白账本开始。**仓库中的 `config/strategy-profile.json` 是公开规则快照。要使用该快照，先确认它仍是想用的版本，再按[首次启动说明](DEPLOY.md#构建和首次启动)导入空白 TEST 1 和 LIVE，启动后分别核对已初始化账户的设置。升级既有环境时，旧 TEST 2–10 留在原路径归档。钱包在本程序之外已有的挂单和持仓仍须在接入时核对。
 
 若要保留旧 TEST 历史，或本程序后来已经有真实 LIVE 交易，应按 [部署指南](DEPLOY.md)保存最新一致性账本及与之配套的加密钱包。网页 LIVE 页可下载、上传单个加密迁移包；新服务器仍须由管理员先配置 Docker、HTTPS 与登录。服务器完整运维备份应包含整个 `runtime/server`（所有既有账本、`execution-mode.json`、钱包及持久状态）、`.env` 和实际使用的 Compose 覆盖文件（如有），解锁密码与备份文件分开保管。旧式 `compose.live.yaml`、`/etc/pm-nautilus/live.json.age` 和 `/run/pm-nautilus/live.json` 仅适用于旧部署，不是网页钱包流程。换电脑后克隆 GitHub 可继续开发或远程管理原服务器，不必把签名私钥复制到新电脑。
 
@@ -82,6 +82,8 @@ mkdir -p artifacts
 git archive --format=zip --prefix=PM-NAUTILUS/ --output=artifacts/PM-NAUTILUS-source.zip HEAD
 git bundle create artifacts/PM-NAUTILUS.bundle main
 ```
+
+迁移 TEST 1 录制时须另行备份 `test-recordings` 卷并核对封存文件的 SHA-256。迁移 LIVE 时一并保留旧凭证、微额应收和服务器 `.env` 中的赎回门槛。[部署与恢复](DEPLOY.md) · [录制与导出](BACKTEST.md#test-1-持续录制)
 
 ## 4. 在新环境接手开发
 

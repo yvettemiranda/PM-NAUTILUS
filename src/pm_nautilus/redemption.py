@@ -934,6 +934,9 @@ class RedemptionService:
 
     def identify(self, token, payouts):
         r = self.r
+        version = getattr(token, "protocol_version", "v1")
+        if version != "v1" and (version != "v2" or r.mode != "TEST" or r.store.mode != "TEST"):
+            raise ValueError("Protocol V2 仅支持 TEST")
         cycle_key = r.cycle_id(token)
         cycle = r.business["cycles"].get(cycle_key)
         if (
@@ -959,6 +962,8 @@ class RedemptionService:
             "generation": r.store.generation,
             "error": None,
         }
+        if version != "v1":
+            claim["protocol_version"] = version
         targets = r.business["targets"]
         settled_length = len(r.business["settled"])
         try:
@@ -980,6 +985,13 @@ class RedemptionService:
         r = self.r
         if claim["generation"] != r.store.generation or claim["state"] == "CREDITED":
             return
+        version = claim.get("protocol_version", "v1")
+        # Pre-migration CTF claims may predate retained token metadata.
+        token = getattr(r, "tokens", {}).get(claim["token_id"])
+        if getattr(token, "protocol_version", "v1") != version or (
+            version != "v1" and (version != "v2" or r.mode != "TEST" or r.store.mode != "TEST")
+        ):
+            raise ValueError("结算权利协议不匹配")
         if r.mode == "TEST":
             if claim["state"] == "IDENTIFIED":
                 # Separate observable step; no cash yet. Failed persistence
@@ -1217,7 +1229,10 @@ class RedemptionService:
                         if observe is not None and r.store.generation == generation:
                             await observe(raw, token)
                         if check_resolution:
-                            payouts = resolution(raw, token)
+                            peers = (
+                                r.tokens[tid] for tid in r.condition_token_ids(token.condition_id)
+                            )
+                            payouts = resolution(raw, token, known_tokens=peers, mode=r.mode)
                             if payouts is not None and r.store.generation == generation:
                                 capture = getattr(r, "capture_observer", None)
                                 if capture is not None:

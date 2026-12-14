@@ -12,6 +12,7 @@ from collections import defaultdict
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from email.utils import parsedate_to_datetime
 
 import httpx
@@ -19,11 +20,19 @@ import msgspec
 from websockets.asyncio.client import connect, process_exception
 from websockets.exceptions import ConnectionClosed
 
-from .config import micros
+from .config import SCALE, micros
 from .books import Book
 from .capture_feed import MarketCapture
 from .rules import Token, Fees, SUPPORTED_CLOB_TICKS
-from .market_availability import market_state, missing_orderbook
+from .market_availability import (
+    market_assets,
+    market_state,
+    market_version,
+    missing_orderbook,
+    trading_eligible,
+    verify_assets,
+)
+from .market_feed import MarketFeed
 from .store import observed_book_reader
 from .service_freshness import STALE_SECONDS
 
@@ -89,7 +98,7 @@ def timestamp(value):
 
 
 def array(value):
-    result = json.loads(value) if isinstance(value, str) else value
+    result = json.loads(value, parse_float=Decimal) if isinstance(value, str) else value
     return result if isinstance(result, list) else []
 
 
@@ -107,38 +116,79 @@ def _named_augmented_market(market):
     return False
 
 
-def normalize(event, *, include_independent=False, include_augmented=False):
+def _exact_units(value):
+    # Fee terms and final payouts must fit the ledger without guessing or rounding.
+    number = Decimal(str(value))
+    if not number.is_finite() or not 0 <= number <= 1:
+        raise ValueError("费率或兑付比例无效")
+    result = micros(value)
+    if Decimal(result) / SCALE != number:
+        raise ValueError("费率或兑付比例精度超限")
+    return result
+
+
+def normalize(
+    event,
+    *,
+    include_independent=False,
+    include_augmented=False,
+    include_v2=False,
+    allow_legacy_ctf=False,
+    counters=None,
+):
+    markets = event.get("markets") or []
+
+    def count(reason, amount=1):
+        if counters is not None and amount:
+            counters[reason] = counters.get(reason, 0) + amount
+
     if any(
         event.get(k) is not v for k, v in (("active", True), ("closed", False), ("archived", False))
     ):
+        count("EVENT_INACTIVE", len(markets))
         return []
-    markets = event.get("markets", [])
     augmented = event.get("negRiskAugmented") is True
     if not markets or (augmented and not include_augmented):
+        count("SCOPE", len(markets))
         return []
     neg_risk = event.get("negRisk") is True
     if augmented and not neg_risk:
         if event.get("negRisk") is False or event.get("enableNegRisk") is not True:
+            count("SCOPE", len(markets))
             return []
         neg_risk = True
     independent = len(markets) > 1 and not neg_risk
     if independent and (not include_independent or event.get("enableNegRisk") is True):
+        count("SCOPE", len(markets))
         return []
     n = len(markets) if neg_risk and len(markets) > 1 else 2
     out = []
     for m in markets:
-        if independent and (type(m.get("id")) not in (str, int) or not str(m["id"]).strip()):
+        if not isinstance(m, dict):
+            count("INVALID_METADATA")
             continue
-        if augmented and not _named_augmented_market(m):
+        if (augmented and not _named_augmented_market(m)) or (
+            (independent or augmented)
+            and type(m.get("negRisk")) is bool
+            and m["negRisk"] != neg_risk
+        ):
+            count("SCOPE")
             continue
-        if (independent or augmented) and type(m.get("negRisk")) is bool:
-            if m["negRisk"] != neg_risk:
-                continue
-        # CTF outcomes use clobTokenIds and the CTF redemption path. V2 uses
-        # positionIds and a different exchange/settlement path.
-        if m.get("version", event.get("version")) not in {None, "v1"} or m.get("positionIds"):
+        try:
+            # A version on the parent event cannot identify an individual
+            # market. Only archived, pre-migration CTF observations may omit it.
+            if m.get("version") is None and (
+                not allow_legacy_ctf or event.get("version") not in (None, "v1")
+            ):
+                raise ValueError("市场缺少协议版本")
+            version = market_version(m)
+        except ValueError:
+            count("UNSUPPORTED_VERSION")
             continue
-        if any(
+        if version == "v2" and not include_v2:
+            count("V2_DISABLED")
+            continue
+        if not trading_eligible(m, version) or any(
             m.get(k) is not v
             for k, v in (
                 ("active", True),
@@ -148,78 +198,113 @@ def normalize(event, *, include_independent=False, include_augmented=False):
                 ("enableOrderBook", True),
             )
         ):
+            count("INACTIVE")
             continue
+        reason = "INVALID_IDENTITY"
         try:
             condition = m.get("conditionId", "")
-            if len(condition) != 66 or not condition.startswith("0x"):
+            if not re.fullmatch(r"0x[0-9a-fA-F]{64}", condition) or any(
+                type(item.get("id")) not in (str, int) or not str(item["id"]).strip()
+                for item in (event, m)
+            ):
+                count(reason)
                 continue
-            int(condition[2:], 16)
-            ids, outcomes = array(m.get("clobTokenIds")), array(m.get("outcomes"))
-            if len(ids) != 2 or len(outcomes) != 2 or len(set(ids)) != 2:
-                continue
-            if any(not str(x).isdigit() for x in ids):
-                continue
+            ids, outcomes = market_assets(m, version)
+            reason = "INVALID_FEES"
             enabled = m.get("feesEnabled")
             schedule = m.get("feeSchedule") or {}
             fees = Fees(
                 enabled,
-                micros(schedule["rate"]) if enabled else 0,
+                _exact_units(schedule["rate"]) if enabled else 0,
                 schedule["exponent"] if enabled else 1,
             )
+            reason = "INVALID_TIME"
             opened = timestamp(m.get("startDate")) or timestamp(event.get("startDate"))
             ends = timestamp(m.get("endDate")) or timestamp(event.get("endDate"))
             if opened is None or ends is None or ends <= opened:
+                count(reason)
                 continue
-            tick, minimum = micros(m["orderPriceMinTickSize"]), micros(m["orderMinSize"])
-            if tick not in SUPPORTED_CLOB_TICKS or minimum <= 0:
+            reason = "UNSUPPORTED_TICK"
+            tick = _exact_units(m["orderPriceMinTickSize"])
+            if tick not in SUPPORTED_CLOB_TICKS:
+                count(reason)
                 continue
+            reason = "INVALID_MINIMUM"
+            minimum = micros(m["orderMinSize"])
+            if minimum <= 0 or Decimal(minimum) / SCALE != Decimal(str(m["orderMinSize"])):
+                count(reason)
+                continue
+            reason = "INVALID_METADATA"
             tags = {
                 str(t["id"]): t.get("label") or t.get("slug") or str(t["id"])
-                for t in event.get("tags", []) + m.get("tags", [])
+                for t in (event.get("tags") or []) + (m.get("tags") or [])
                 if t.get("id") is not None
             }
-            for tid, outcome in zip(ids, outcomes, strict=True):
-                out.append(
-                    Token(
-                        str(tid),
-                        str(event["id"]),
-                        str(m["id"]),
-                        condition,
-                        str(outcome),
-                        n,
-                        neg_risk,
-                        opened,
-                        ends,
-                        fees,
-                        minimum,
-                        tick,
-                        event.get("title", ""),
-                        m.get("question", ""),
-                        event.get("slug", ""),
-                        tuple(tags),
-                        tuple(tags.values()),
-                        timestamp(m.get("gameStartTime") or event.get("startTime")),
-                        independent_market=independent,
-                        augmented_neg_risk=augmented,
-                    )
+            pair = [
+                Token(
+                    tid,
+                    str(event["id"]),
+                    str(m["id"]),
+                    condition,
+                    outcome,
+                    n,
+                    neg_risk,
+                    opened,
+                    ends,
+                    fees,
+                    minimum,
+                    tick,
+                    event.get("title", ""),
+                    m.get("question", ""),
+                    event.get("slug", ""),
+                    tuple(tags),
+                    tuple(tags.values()),
+                    timestamp(m.get("gameStartTime") or event.get("startTime")),
+                    independent_market=independent,
+                    augmented_neg_risk=augmented,
+                    protocol_version=version,
                 )
-        except (KeyError, ValueError, TypeError):
+                for tid, outcome in zip(ids, outcomes, strict=True)
+            ]
+        except (ArithmeticError, AttributeError, KeyError, ValueError, TypeError):
+            count(reason)
             continue  # Missing metadata never silently means fee-free/tradable.
+        out.extend(pair)
+        count("ACCEPTED_V2" if version == "v2" else "ACCEPTED_V1")
     return out
 
 
-def resolution(raw, token):
+class UnverifiedResolution(ValueError):
+    """The venue reports a final result but the identities or amounts cannot be proven."""
+
+
+def resolution(raw, token, *, known_tokens=(), mode="TEST"):
+    token.check_mode(mode)
     if str(raw.get("id")) != token.market_id or raw.get("conditionId") != token.condition_id:
         raise ValueError("结算 Market/Condition 身份不匹配")
-    status = str(raw.get("umaResolutionStatus", "")).lower()
-    if raw.get("closed") is not True or status not in {"resolved", "settled"}:
+    if market_version(raw) != token.protocol_version:
+        raise ValueError("结算市场协议身份不匹配")
+    v2 = token.protocol_version == "v2"
+    status = str(raw.get("resolutionStatus" if v2 else "umaResolutionStatus", "")).lower()
+    if v2 and raw.get("closed") is True and status not in ("inactive", "active", "resolved"):
+        raise UnverifiedResolution("已关闭的 V2 市场缺少可识别的定案状态")
+    if status not in (("resolved",) if v2 else ("resolved", "settled")):
         return None
-    ids = list(map(str, array(raw.get("clobTokenIds"))))
-    prices = [micros(p) for p in array(raw.get("outcomePrices"))]
-    if len(set(ids)) != 2 or len(prices) != 2 or token.token_id not in ids:
-        return None
-    if sorted(prices) not in ([0, 1_000_000], [500_000, 500_000]):
-        return None
+    try:
+        if raw.get("closed") is not True:
+            raise ValueError("定案与关闭状态不符")
+        ids = verify_assets(raw, token, known_tokens, legacy_payout=True)
+        prices = [_exact_units(p) for p in array(raw.get("outcomePrices"))]
+        if len(prices) != 2 or sum(prices) != SCALE:
+            raise ValueError("结算比例无效")
+        # Only the official, finalized pair can support fractional TEST payouts
+        # (e.g. LFMP). Never infer them from a quote, a missing leg or a WS winner.
+        if sorted(prices) not in ([0, SCALE], [SCALE // 2, SCALE // 2]) and (
+            mode != "TEST" or "outcomes" not in raw
+        ):
+            raise ValueError("缺少可验证的按比例兑付依据")
+    except (ArithmeticError, TypeError, ValueError) as exc:
+        raise UnverifiedResolution("定案资料不完整或与持仓不符") from exc
     return dict(zip(ids, prices, strict=True))
 
 
@@ -239,6 +324,7 @@ class MarketService:
         )
         self.tasks = {}
         self.streams = {}
+        self.feed = MarketFeed()
         self.active_groups = {}
         self.sockets = {}
         self._ws_ssl_context = None
@@ -308,7 +394,7 @@ class MarketService:
                     taskRunning=task is not None and not task.done(),
                 )
             )
-        return {"groups": groups, "groupCount": len(groups)}
+        return self.feed.diagnostics(groups)
 
     def remember_error(self, key, exc):
         name = type(exc).__name__
@@ -461,6 +547,7 @@ class MarketService:
         tokens = {}
         seen = set()
         checked_markets = set()
+        counters = {}
         scan_versions = self._tick_versions.copy()
         after_cursor = None
         cursors = set()
@@ -505,9 +592,13 @@ class MarketService:
                         event,
                         include_independent=include_independent,
                         include_augmented=include_augmented,
+                        include_v2=getattr(r, "mode", None) == "TEST",
+                        counters=counters,
                     ):
                         # normalize accepts only SDK-supported ticks.
                         previous = r.tokens.get(t.token_id)
+                        t.check_update(previous)
+                        t.check_update(tokens.get(t.token_id))
                         tokens[t.token_id] = previous if previous == t else t
                     checked_markets.update(
                         str(m["id"])
@@ -546,6 +637,7 @@ class MarketService:
                 tokens.pop(tid, None)
             merged = [replace(t, open=False) for tid, t in r.tokens.items() if tid not in tokens]
             r.add_tokens(merged + list(tokens.values()), [t["id"] for t in self.categories])
+            self.scan_status["discoveryCounts"] = dict(counters)
             self.scan_status["lastScanAt"] = datetime.now(timezone.utc).isoformat()
             status.update(
                 lastSuccessAt=self.scan_status["lastScanAt"],
@@ -950,6 +1042,30 @@ class MarketService:
             self.scan_status["streamError"] = current
             self.runtime.store.put("scan", self.scan_status)
 
+    def _notice(self, msg, allowed):
+        # A lifecycle notification is only a wake-up hint. Never import tokens,
+        # close books or credit an outcome from a WebSocket announcement.
+        condition = msg.get("condition_id") or msg.get("market")
+        if not isinstance(condition, str) or not condition:
+            return
+        kind = msg["event_type"]
+        if kind == "new_market":
+            self.feed.hint(kind)
+            return
+        ids = {
+            tid
+            for tid in allowed
+            if (token := self.runtime.tokens.get(tid)) and token.condition_id == condition
+        }
+        if not ids or not self.feed.hint(kind):
+            return
+        for service in self._tick_services():
+            if not service.on_resolution or not ids.intersection(service.runtime.monitored):
+                continue
+            if service.resolution_task is None or service.resolution_task.done():
+                service.resolution_task = asyncio.create_task(service.run_resolution())
+                self.feed.counts["hintChecks"] += 1
+
     def message(self, msg, allowed, *, _prepared=None):
         if self.closed:
             return
@@ -962,10 +1078,17 @@ class MarketService:
             _prepared = None
         allowed = set(allowed) - getattr(r, "market_availability", {}).keys()
         kind = msg.get("event_type")
+        if kind in ("new_market", "market_resolved"):
+            return self._notice(msg, allowed)
         if self.unsupported_ticks and kind != "tick_size_change":
             allowed.difference_update(self.unsupported_ticks)
         ts = int(msg.get("timestamp", 0)) * 1_000_000
         if kind == "price_change":
+            resync = None
+            if self.hub is None:
+                msg, resync = self.feed.changes(r, allowed, msg)
+                if _prepared is not None and _prepared.raw is not msg:
+                    _prepared = None
             affected = [] if self.capture is not None and self.capture.recording() else None
             for index, change in enumerate(msg.get("price_changes", [])):
                 tid = change.get("asset_id")
@@ -985,7 +1108,8 @@ class MarketService:
                     if _prepared is not None
                     else [(micros(change["price"]), micros(change["size"]))]
                 )
-                if side and b.delta(side, levels, ts):
+                at = max(ts, b.timestamp) if change.get("epoch") else ts
+                if side and b.delta(side, levels, at):
                     r.checkpoint_shadow(tid, shadow)
                     r.native.feed_delta(r.tokens[tid], b, side, levels)
                     r.dirty.add(r.cycle_id(r.tokens[tid]))
@@ -995,6 +1119,7 @@ class MarketService:
                 # Capture a whole exchange frame before strategy evaluation.
                 self.capture.observe("deltas", affected, ts // 1_000_000)
             r.drain()
+            return resync
         elif kind == "book":
             tid = msg.get("asset_id")
             if tid in allowed and msg.get("market") == r.tokens[tid].condition_id:
@@ -1009,6 +1134,12 @@ class MarketService:
                 bids, asks = levels("bids"), levels("asks")
                 if not self._snapshot_matches_tick(tid, bids, asks):
                     return
+                if self.hub is None:
+                    checked = self.feed.snapshot(r, tid, msg, ts)
+                    if not isinstance(checked, dict):
+                        return checked
+                    if checked is not msg:
+                        ts = int(checked["timestamp"]) * 1_000_000
                 before_revision = r.books[tid].revision
                 r.book(tid, bids, asks, ts)
                 if r.books[tid].ready and r.books[tid].revision != before_revision:
@@ -1214,16 +1345,24 @@ class MarketService:
                 # Read per message: a subscription change during the yield below
                 # applies to the next message. message() copies this set.
                 changed = self.message(msg, self.subscription_members(group))
-                if changed is not None and changed in self.subscription_members(group):
+                if changed is not None:
+                    ids = changed if isinstance(changed, set) else {changed}
                     async with self.subscription_lock:
-                        if changed in self.subscription_members(group):
-                            await ws.send(
-                                json.dumps({"operation": "unsubscribe", "assets_ids": [changed]})
+                        ids = sorted(ids & set(self.subscription_members(group)))
+                        if ids:
+                            self.stream_state(
+                                group, "AWAITING_BOOKS", self.streams[group].get("error")
                             )
-                            if changed not in self.unsupported_ticks:
+                            await ws.send(
+                                json.dumps({"operation": "unsubscribe", "assets_ids": ids})
+                            )
+                            ids = [tid for tid in ids if tid not in self.unsupported_ticks]
+                            if ids:
                                 await ws.send(
-                                    json.dumps({"operation": "subscribe", "assets_ids": [changed]})
+                                    json.dumps({"operation": "subscribe", "assets_ids": ids})
                                 )
+                            if isinstance(changed, set):
+                                self.feed.counts["resyncRequests"] += len(ids)
                 # Large snapshot bursts must allow other sockets' timers to run.
                 await asyncio.sleep(0)
             if self.streams[group]["state"] != "READY" and all(
@@ -1297,12 +1436,13 @@ class MarketService:
                     completed.result()
                 if self.scan_task is None and (
                     self._scan_finished_at is None
+                    or (self.hub or self).feed.scan_due()
                     or asyncio.get_running_loop().time() - self._scan_finished_at
                     >= DISCOVERY_SECONDS
                 ):
                     # Public discovery may await hundreds of cursor pages. Keep
                     # control checks independent without overlapping scans or
-                    # shortening the interval measured from scan completion.
+                    # running more than one hint-triggered scan at a time.
                     self.scan_task = asyncio.create_task(self.run_scan())
                 self.runtime.refresh_eligibility()
                 self.capture_control(refresh=True)
@@ -1330,6 +1470,8 @@ class MarketService:
 
     async def run_scan(self):
         try:
+            if self.hub is None:
+                self.feed.scan_started()
             await self.scan()
         except Exception as exc:
             if not self.closed:
@@ -1337,6 +1479,8 @@ class MarketService:
                 self.remember_error("serviceError", exc)
         finally:
             self._scan_finished_at = asyncio.get_running_loop().time()
+            if self.hub is None:
+                self.feed.scan_finished()
 
     async def run_resolution(self):
         try:
@@ -1389,6 +1533,10 @@ class _PublicStore:
 
 
 class _PublicRuntime:
+    # The shared, public-only catalog supplies TEST accounts. Consumers must
+    # independently pass the mode check before receiving any V2 identities.
+    mode = "TEST"
+
     def __init__(self, hub):
         self.hub = hub
         self.store = _PublicStore()
@@ -1401,6 +1549,7 @@ class _PublicRuntime:
         for token in tokens:
             tid = token.token_id
             previous = self.tokens.get(tid)
+            token.check_update(previous)
             scan_versions = self.hub._scan_tick_versions
             if (
                 previous is not None
@@ -1519,12 +1668,15 @@ class PublicMarketHub(MarketService):
                 self.discovered_at is None
                 or now - self.discovered_at >= DISCOVERY_SECONDS
                 or needs_expansion
+                or self.feed.scan_due()
             ):
                 self._scan_tick_versions = dict(self._tick_versions)
+                self.feed.scan_started()
                 try:
                     await super().scan()
                 finally:
                     self._scan_tick_versions = None
+                    self.feed.scan_finished()
                 if self.scan_status.get("lastError") is None and not self.scan_status.get(
                     "storageDeferred"
                 ):
@@ -1545,6 +1697,7 @@ class PublicMarketHub(MarketService):
             service.scan_status["storageDeferred"] = True
             return
         service.scan_status.pop("storageDeferred", None)
+        include_v2 = getattr(service.runtime, "mode", None) == "TEST"
         try:
             # Discovery belongs to the shared source. Fatal acknowledgements and
             # stream health belong to each mode and must not be replayed by a scan.
@@ -1552,11 +1705,17 @@ class PublicMarketHub(MarketService):
                 "scanning",
                 "lastError",
                 "eventCountScanned",
+                "discoveryCounts",
                 "lastScanAt",
                 "categoryError",
             ):
                 if key in self.scan_status:
                     service.scan_status[key] = self.scan_status[key]
+            if not include_v2 and "discoveryCounts" in self.scan_status:
+                counts = dict(self.scan_status["discoveryCounts"])
+                if "ACCEPTED_V2" in counts:
+                    counts["V2_DISABLED"] = counts.get("V2_DISABLED", 0) + counts.pop("ACCEPTED_V2")
+                service.scan_status["discoveryCounts"] = counts
             service.categories = [dict(category) for category in self.categories]
             if self.scan_status.get("categoryError") is None:
                 service.scan_status.pop("categoryError", None)
@@ -1575,6 +1734,7 @@ class PublicMarketHub(MarketService):
                     tid: token
                     for tid, token in self.runtime.tokens.items()
                     if token.open
+                    and (include_v2 or token.protocol_version == "v1")
                     and token.tick in SUPPORTED_CLOB_TICKS
                     and tid not in service.unsupported_ticks
                     and (include_independent or not token.independent_market)
@@ -1888,7 +2048,7 @@ class PublicMarketHub(MarketService):
     def diagnostics_for(self, service):
         groups = []
         if not self.streams:
-            return {"groups": groups, "groupCount": 0}
+            return self.feed.diagnostics(groups)
         subscribed = self.consumer_subscription_ids(service)
         book_ready = _book_ready_reader(service.runtime)
         for group in sorted(self.streams):
@@ -1911,7 +2071,7 @@ class PublicMarketHub(MarketService):
                     taskRunning=task is not None and not task.done(),
                 )
             )
-        return {"groups": groups, "groupCount": len(groups)}
+        return self.feed.diagnostics(groups)
 
     def _deliver_message(self, service, msg, allowed, _prepared):
         service.message(msg, self._consumer_allowed(service, allowed))
@@ -1947,6 +2107,9 @@ class PublicMarketHub(MarketService):
             return
         allowed = set(allowed)
         kind = msg.get("event_type")
+        if kind in ("new_market", "market_resolved"):
+            return self._notice(msg, allowed)
+        resync = None
         if self.unsupported_ticks and kind != "tick_size_change":
             allowed.difference_update(self.unsupported_ticks)
         ts = int(msg.get("timestamp", 0)) * 1_000_000
@@ -1968,10 +2131,19 @@ class PublicMarketHub(MarketService):
             )
             if not self._snapshot_matches_tick(tid, bids, asks):
                 return
+            checked = self.feed.snapshot(self.runtime, tid, msg, ts)
+            if not isinstance(checked, dict):
+                return checked
+            if checked is not msg:
+                msg, _prepared = checked, None
+                ts = int(msg["timestamp"]) * 1_000_000
             if not self.runtime.books[tid].snapshot(bids, asks, ts):
                 return
             self._availability_timestamp_floor.pop(tid, None)
         elif kind == "price_change":
+            filtered, resync = self.feed.changes(self.runtime, allowed, msg)
+            if filtered is not msg:
+                msg, _prepared = filtered, None
             for index, change in enumerate(msg.get("price_changes", [])):
                 tid = change.get("asset_id")
                 if tid not in allowed or msg.get("market") != self.runtime.tokens[tid].condition_id:
@@ -1984,12 +2156,13 @@ class PublicMarketHub(MarketService):
                     else None
                 )
                 if side:
-                    self.runtime.books[tid].delta(
+                    book = self.runtime.books[tid]
+                    book.delta(
                         side,
                         _prepared.change_level(index)
                         if _prepared is not None
                         else [(micros(change["price"]), micros(change["size"]))],
-                        ts,
+                        max(ts, book.timestamp) if change.get("epoch") else ts,
                     )
         elif kind == "tick_size_change":
             tid = msg.get("asset_id")
@@ -2017,3 +2190,4 @@ class PublicMarketHub(MarketService):
                 self.consumer_error(service, exc)
         if kind == "tick_size_change":
             return tid
+        return resync

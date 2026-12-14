@@ -30,6 +30,7 @@ def event(i=1):
                 "acceptingOrders": True,
                 "enableOrderBook": True,
                 "conditionId": "0x" + "a" * 64,
+                "version": "v1",
                 "clobTokenIds": ["1", "2"],
                 "outcomes": ["Yes", "No"],
                 "feesEnabled": False,
@@ -206,6 +207,7 @@ def test_unsupported_protocol_version_never_enters_ctf_discovery(version):
 
 def test_v2_position_ids_are_rejected_even_without_version_metadata():
     e = event()
+    e["markets"][0].pop("version")
     e["markets"][0]["positionIds"] = ["10", "11"]
     assert normalize(e) == []
 

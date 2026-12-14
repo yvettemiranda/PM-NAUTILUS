@@ -178,7 +178,8 @@ restore_running_accounts() {
         awk 'tolower($1) == "x-pm-csrf:" {print $2}' | tr -d '\r')
     [ -n "$csrf" ] || die "无法取得控制请求令牌"
     for number in $RUNNING; do
-        result=$(curl_auth -X POST -H "x-pm-csrf: $csrf" "$BASE/api/test/start?account_id=$number" |
+        # Initial discovery can outlast an ordinary read. Never repeat a POST on timeout.
+        result=$(curl_auth --max-time "$MARKET_TIMEOUT" -X POST -H "x-pm-csrf: $csrf" "$BASE/api/test/start?account_id=$number" |
             json "print(d.get('strategy', {}).get('status'), d.get('error'))")
         info "账户 $number: $result"
     done

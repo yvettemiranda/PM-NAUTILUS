@@ -64,6 +64,10 @@ class Side:
 
 @dataclass
 class Book:
+    # Transport-only state. Never serialize a publisher cursor into the ledger
+    # or restore it on a new connection.
+    _feed_cursor = None
+    _feed_resync = False
     bid: Side = field(default_factory=Side)
     ask: Side = field(default_factory=Side)
     ready: bool = False
@@ -107,3 +111,5 @@ class Book:
 
     def disconnect(self):
         self.ready = False
+        self._feed_cursor = None
+        self._feed_resync = False

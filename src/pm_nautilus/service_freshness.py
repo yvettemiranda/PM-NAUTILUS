@@ -28,6 +28,7 @@ PUBLIC_QUERY_ERRORS = {
     "TooManyRedirects",
     "TimeoutError",
     "ConnectionError",
+    "UnverifiedResolution",
     "ValueError",
     "RuntimeError",
     "query_failed",

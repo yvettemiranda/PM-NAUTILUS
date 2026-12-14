@@ -1,6 +1,7 @@
 """Offline interleavings at the shared full-validation and actual POST boundary."""
 
 import asyncio
+from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -11,7 +12,7 @@ from nautilus_trader.model.identifiers import ClientOrderId, VenueOrderId
 
 from pm_nautilus.live import LiveExecution, _LedgerGate, _TrackedRetryManager
 from pm_nautilus.store import Store
-from pm_nautilus.rules import Fees
+from pm_nautilus.rules import Fees, Token
 
 from test_live_recovery import controlled_runtime, flush
 from test_live_submit_cleanup import prepared_order
@@ -186,7 +187,13 @@ def test_paused_sell_can_exit_with_external_open_order_but_validation_blocks_it(
         owner = SimpleNamespace(
             status="PAUSED",
             tokens={
-                "1": SimpleNamespace(
+                "1": Token(
+                    market_id="market",
+                    condition_id="condition",
+                    direction="Yes",
+                    result_count=2,
+                    opened_ns=0,
+                    ends_ns=1,
                     tick=1000,
                     neg_risk=False,
                     min_size=5_000_000,
@@ -233,6 +240,11 @@ def test_paused_sell_can_exit_with_external_open_order_but_validation_blocks_it(
         await _TrackedRetryManager(inner, client).run("submit_order", [order_id], operation)
         inner.run.assert_awaited_once()
         assert str(order_id) in client._post_possible
+        original = owner.tokens["1"]
+        owner.tokens["1"] = replace(original, protocol_version="v2")
+        with pytest.raises(ValueError, match="TEST"):
+            client._check_post_ready(order_id)
+        owner.tokens["1"] = original
         client.ready = False
         with pytest.raises(ValueError, match="状态已变化"):
             await _TrackedRetryManager(inner, client).run("submit_order", [order_id], operation)

@@ -4,6 +4,8 @@
 
 ## TEST 与历史回测
 
+TEST 按市场版本分别读取 V1 与 V2 的资产编号，使用同一套买卖规则。打开「市场 → 市场与行情诊断」可看两版的覆盖、持仓、已估价浮盈亏、报价检查、重订阅与延迟深度观察。录制区接近满额时会将旧分段校验后移入同盘归档区。LIVE 仍只接受 V1。[统计口径及升级限制](docs/MARKET_COMPATIBILITY.md)
+
 当前版本从 [main](https://github.com/yvettemiranda/PM-NAUTILUS/tree/main) 获取。TEST 使用原 1 号账户和原账本 `TEST/state.sqlite`。升级前须确认旧 2–10 号没有未完成事项，已有账本按原路径归档保留。见 [TEST 账户](docs/TEST_ACCOUNTS.md)。
 
 「回测」接受按历史观测时间整理的公开盘口数据，在独立模拟账本上应用指定参数和起始资金，生成成交明细和净值曲线。可在同一段行情上重跑、比较参数，也可在本地和已运行的 TEST 1 逐笔对照。见 [历史回测](docs/BACKTEST.md)。

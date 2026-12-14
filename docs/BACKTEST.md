@@ -28,7 +28,34 @@ uv run --frozen python -m pm_nautilus.backtest_cli /path/to/segments /path/to/re
 uv run --frozen python -m pm_nautilus.capture_replay /path/to/tape.ndjson.gz --directory /path/to/segments
 ```
 
-每台服务器默认提供 4 GiB 录制空间，并为账本等服务保留至少 12 GiB 或磁盘总量的 20%，取较高值。到达任一限制后停止写入，空间恢复后重新采集；已封存文件保留。容量取决于实际订阅数和盘口更新频率，按页面几天的实际增长估算。先下载已封存分段并解包，核验本地 gzip 完整性和服务器 SHA-256。获准清理后再运行下面命令，只释放已验证的分段。工具会再次核验。释放后查看最后写入时间和文件增长，确认新数据开始记录。在回测中标出从最后一次成功写入到恢复之间的缺口。密码走交互提示。
+### 本机归档与容量预警
+
+Docker Compose 默认启用 `PM_TEST_CAPTURE_AUTO_ARCHIVE=true`。原生运行要显式开启。归档和录制共用同一目录锁，自动任务随录制程序启动，不需要安装系统定时器。关闭自动归档后，原有归档仍可查看和下载。
+
+| 范围 | 默认上限 | 达到上限后 |
+| --- | --- | --- |
+| 录制区 | 4 GiB | 暂停写入，归档腾出配额后自动恢复并标注缺口 |
+| 本机归档区 | 8 GiB 或 8192 段，先到为准 | 保留旧文件，暂停归档，录制区有余量时仍可继续写入 |
+| 磁盘保护 | 至少保留 12 GiB 或磁盘总量的 20%，取较高值 | 空间或 inode 不足时暂停写入和归档 |
+
+录制区达到 75% 或配额已满时，后台每 30 秒最多处理一个最早封存段。校验在写入锁外执行，检查 gzip 完整性、录制头尾、时间和编号，计算 SHA-256。单段压缩文件不得超过 64 MiB，解压上限为 2 GiB，校验限时 90 秒。若校验失败，保留原件，约 15 分钟后重试。下载期间暂停移动文件和释放副本。
+
+归档在同一卷的 `archive/` 中建立不可覆盖的硬链接和 `.sha256` 校验记录，同步到盘并核对文件身份后才移除原目录中的链接。中断后同一文件的两个链接只计一次，下次归档会继续校验。**同盘归档不能抵御磁盘损坏，也不释放物理磁盘空间。** 默认两区合计最多占用 12 GiB 录制内容，另有少量校验记录和文件系统开销。原来已有 4 GiB 录制时，最多再增长约 8 GiB。长期留存仍须定期导出到独立存储。归档不会调用网络，也不会补录过去的缺口。
+
+`GET /api/backtest/capture` 的 `bytes` 和 `remainingBytes` 只计算录制区。`archiveBytes` 和 `archiveCount` 只计算归档区。`sealedCount` 和逐日下载涵盖两区。两区任一达到 80% 时对应的 `quotaWarning` 或 `archiveWarning` 会亮起。归档状态 `full`、`disk_low`、`error` 分别表示归档额度不足、磁盘保护和校验或读写失败。`latestSealedMs` 标记最后封存段的结束时间，`lastWriteMs` 标记当前进程最近一次成功写入。恢复录制后要检查后者是否持续前进。
+
+如果录制进程已离线，也可以手工预览或校验归档。在线时命令会因目录被占用而退出。将下列路径替换为录制区目录。第一个命令不移动文件，第二个最多处理一个分段，`--limit` 可设为 1 至 4。可在归档目录内执行 `sha256sum -c -- *.sha256` 核对本机文件。
+
+```sh
+uv run --frozen python -m pm_nautilus.capture_archive --directory /path/to/segments
+uv run --frozen python -m pm_nautilus.capture_archive --directory /path/to/segments --apply --limit 1
+```
+
+### 下载、恢复和手动释放
+
+逐日下载和按分段下载沿用原入口。解包后保留原文件名，用上文的回测或合并命令读取目录。离线读取原录制区目录时，会同时读取 `archive/`。迁移或回退到不支持归档区的旧版本前，逐日导出两区内容并检查本地副本。
+
+容量取决于实际订阅数和盘口更新频率，按页面几天的实际增长估算。先下载已封存分段并解包，再核验本地 gzip 完整性和服务器 SHA-256。获准清理后再运行下面命令，按时间顺序只释放已验证的服务器副本。工具会再次核验。释放后查看最后写入时间和文件增长，确认新数据开始记录。在回测中标出从最后一次成功写入到恢复之间的缺口。密码走交互提示。
 
 ```sh
 uv run --frozen python -m pm_nautilus.capture_admin /path/to/segments --url https://your-app.example --release

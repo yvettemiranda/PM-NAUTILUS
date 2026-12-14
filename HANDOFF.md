@@ -6,6 +6,12 @@
 
 十账户改造前基准 [`4de107a`](https://github.com/yvettemiranda/PM-NAUTILUS/commit/4de107a4dc1a4abaaf08b330eb00803391268e2a) 可从 `main` 历史追溯。
 
+## 2026-12-14 TEST 市场兼容与行情恢复
+
+TEST 可识别 V1 和 V2，行情按资产验序，结算只接收经核验的官方最终结果。原账户、参数、方向和周期规则沿用。「市场」新增诊断，默认开启同盘归档，旧分段继续支持原下载入口。参阅[市场兼容与统计](docs/MARKET_COMPATIBILITY.md)和[录制与导出](docs/BACKTEST.md#test-1-持续录制)。LIVE 不接收 V2。
+
+已经记录 V2 资产后，旧应用无法安全解释新账本。故障时先停止新开仓、保留当前卷和账本，在隔离副本上核实版本和后续增量。仅切换旧镜像或覆盖升级前备份均有风险。
+
 ## 2026-12-01 执行保护、结算与 TEST 展示更新
 
 本批应用发布提交为 `cad7ed8c474adcc7e6631b654b72e0ba852d642f`，已通过本地测试及 AMD64、ARM64 的宿主与 Docker 验证。[本批验证](docs/VALIDATION.md#2026-12-01-发布验证) · [GitHub CI](https://github.com/yvettemiranda/PM-NAUTILUS/actions/runs/46598752002)

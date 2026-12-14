@@ -1067,3 +1067,31 @@ input[type="checkbox"] { width: 15px; height: 15px; margin: 0; }
   .backtest-upload .backtest-field { flex: 1 1 210px; }
   .backtest-upload .button { align-self: end; }
 }
+
+.market-diagnostics {
+  margin: 0 0 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.market-diagnostics summary { cursor: pointer; padding: 12px 14px; line-height: 1.6; font-weight: 600; }
+.market-diagnostics summary span { color: var(--accent); margin-inline-start: 8px; font-weight: 500; }
+.market-diagnostics summary .has-warning { color: var(--warning); }
+.market-diagnostics dl {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 10px 20px;
+  margin: 0 14px;
+  padding: 12px 0 16px;
+  border-top: 1px solid var(--line);
+  line-height: 1.7;
+}
+.market-diagnostics dt { color: var(--muted); }
+.market-diagnostics dd { margin: 0; white-space: pre-line; overflow-wrap: anywhere; color: var(--text-2); }
+@media (max-width: 620px) {
+  .market-diagnostics dl { grid-template-columns: 1fr; gap: 2px; }
+  .market-diagnostics dt:not(:first-child) { margin-top: 8px; }
+  .market-diagnostics summary span { display: block; margin: 4px 0 0; }
+}

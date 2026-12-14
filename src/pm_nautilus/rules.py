@@ -106,6 +106,17 @@ def signed_buy_notional(budget: int, fees: Fees, tick: int, limit: int) -> int:
     return cents * 10_000
 
 
+def valid_asset_id(value):
+    return (
+        type(value) is str
+        and 1 <= len(value) <= 78
+        and value.isascii()
+        and value.isdecimal()
+        and (len(value) == 1 or value[0] != "0")
+        and int(value) < 2**256
+    )
+
+
 @dataclass(frozen=True)
 class Token:
     token_id: str
@@ -129,6 +140,28 @@ class Token:
     open: bool = True
     independent_market: bool = False
     augmented_neg_risk: bool = False
+    # Pre-migration ledgers and tapes contain CTF assets only.
+    protocol_version: str = "v1"
+
+    def __post_init__(self):
+        if self.protocol_version not in ("v1", "v2"):
+            raise ValueError("不支持的市场协议版本")
+        if self.protocol_version == "v2" and not valid_asset_id(self.token_id):
+            raise ValueError("V2 仓位 ID 无效")
+
+    def check_mode(self, mode):
+        if self.protocol_version != "v1" and mode != "TEST":
+            raise ValueError("Protocol V2 仅支持 TEST")
+
+    def check_update(self, previous):
+        if previous is None:
+            return
+        if self.protocol_version != previous.protocol_version or (
+            self.protocol_version == "v2"
+            and (self.market_id, self.condition_id, self.direction)
+            != (previous.market_id, previous.condition_id, previous.direction)
+        ):
+            raise ValueError("合约协议或身份发生改变")
 
     def progress(self, now: int) -> Fraction:
         return Fraction((now - self.opened_ns) * 100, self.ends_ns - self.opened_ns)
@@ -356,8 +389,14 @@ def preview(
     asks: list[Level],
     available: int,
     cycle_budget: int,
+    *,
+    quote_counts=None,
 ) -> Preview | None:
-    if quote_reason(t, c, bids, asks, available):
+    reason = quote_reason(t, c, bids, asks, available)
+    if quote_counts is not None:
+        key = reason or "QUOTE_PASS"
+        quote_counts[key] = quote_counts.get(key, 0) + 1
+    if reason:
         return None
     if t.tick not in SUPPORTED_CLOB_TICKS:
         return None

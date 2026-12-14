@@ -81,7 +81,7 @@
 | START 续账，PAUSE 撤未成交买、卖/止损/结算/赎回继续 | services/paper-automation-service.ts | strategy + app/框架+应用 | 暂停持仓全流程 |
 | 初始资金仅暂停无历史可改；TEST reset 双精确确认 | app.ts, preferences-service.ts | config + app/应用 | 合法/非法请求、固定默认 |
 | reset代次隔离在途行情/结算/任务；不迁旧库 | services/paper-settlement-service.ts | runtime + store/应用 | 延迟回调和重启 |
-| Condition正式closed+resolved/settled；1/0和0.5/0.5 | domain/paper-settlement.ts | market + redemption/应用 | 不明确等待、兄弟条件隔离 |
+| 市场关闭且按协议定案，TEST 支持官方互补比例，LIVE 保留 V1 的 1/0 和 0.5/0.5 | domain/paper-settlement.ts | market + redemption/应用 | 核验资产与方向、异常告警、兄弟条件隔离、重启后单次入账 |
 | 自动赎回 standard/neg-risk + 钱包/抵押资产核对 | 新要求及官方当前合约 | redemption/应用 | 可控RPC/余额/收据、幂等与恢复 |
 | LIVE已知订单持仓核对，不接管手动 | 新要求、框架执行核对 | live + native cache/框架+归属过滤 | 外部订单、迟到Fill、重启差额 |
 | 原生事件持久化→业务投影恢复 | 新要求替代旧SQLite跨远端事务假设 | store + strategy/框架+应用 | 崩溃窗口注入与幂等重放 |

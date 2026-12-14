@@ -300,6 +300,7 @@ class Replay:
             if token.token_id in seen:
                 raise ValueError("同一批市场资料含重复合约")
             seen.add(token.token_id)
+            token.check_update(old)
             if old and (token.market_id, token.condition_id, token.event_id, token.direction) != (
                 old.market_id,
                 old.condition_id,
@@ -620,14 +621,22 @@ class Replay:
         condition = _string(row["conditionId"], "conditionId")
         tokens = runtime.condition_token_ids(condition)
         payout = row["payouts"]
+        # Existing tapes only describe CTF win/loss or 50/50. New official
+        # observations bind both assets to a protocol and may include LFMP.
+        version = row.get("protocolVersion", "v1")
         if (
             type(payout) is not dict
             or len(tokens) != 2
             or set(payout) != set(tokens)
-            or any(type(p) is not int for p in payout.values())
-            or sorted(payout.values()) not in ([0, SCALE], [SCALE // 2, SCALE // 2])
+            or any(runtime.tokens[tid].protocol_version != version for tid in tokens)
+            or any(type(p) is not int or not 0 <= p <= SCALE for p in payout.values())
+            or sum(payout.values()) != SCALE
+            or (
+                "protocolVersion" not in row
+                and sorted(payout.values()) not in ([0, SCALE], [SCALE // 2, SCALE // 2])
+            )
         ):
-            raise ValueError("结算需含该条件的两份正确合约、以及 1/0 或 0.5/0.5 兑付")
+            raise ValueError("结算协议、合约身份或兑付比例无效")
         if condition in self.resolved:
             if self.resolved[condition] != payout:
                 raise ValueError("同一市场的确认结算结果冲突")

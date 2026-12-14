@@ -9,12 +9,14 @@
 1. **服务器地区。** Polymarket 按服务器出口 IP 限制下单。此前硅谷服务器的检查结果为不允许开新仓。启用前从实际交易服务器执行网页“检查账户”，程序会调用官方 `geoblock` 接口，地区不允许则不放行 LIVE。换服务器后应重新核对。 [官方地区限制](https://docs.polymarket.com/api-reference/geoblock)
 2. **市价买单的签名金额至少 1U。** TEST 和 LIVE 都预留手续费，再检查可签名金额是否达到 1U，另行检查市场最小订单份额。LIVE 使用 FAK 即时撮合并取消剩余量，实际成交本金可以低于 1U。 [部分成交示例](STRATEGY_PREFERENCES.md#买入下限与部分成交) · [Polymarket 市价订单](https://docs.polymarket.com/trading/place-orders#place-a-market-order)
 3. **手续费。** 只有吃单方付费，公式为 `份额 × 费率 × p × (1−p)`，按市场类别取费率，精确到 5 位小数，见 [官方费用说明](https://docs.polymarket.com/trading/fees)。买入手续费以 pUSD 在买入金额之外另付（官方 SDK 的计算方式），已计入本轮预算；卖出手续费从所得中扣除。程序读取市场的 `feeSchedule`，LIVE 签名前再用 CLOB 的 `fd` 核对，不一致则不下单。
-4. **可交易市场范围。** TEST 与 LIVE 都会跳过采用本程序尚未支持的合约、签名和赎回路径的 Polymarket Protocol V2 市场（Gamma `version: "v2"` 或带 `positionIds`），以及当前锁定 SDK 1.0.1 不支持的 0.005、0.0025 价格档位。
+4. **可交易市场范围。** 新扫描按每个 Gamma 市场的 `version` 选择合约。V1 取 `clobTokenIds`，V2 取 `positionIds`，两组 ID 同时存在时也按版本选取。TEST 支持两种协议，LIVE 只接入 V1，尚未接入 V2 的 ExchangeV3 签名、授权和赎回。两种模式都跳过未标明版本、版本未知、合约身份不全的市场，以及 0.005、0.0025 等当前 SDK 不支持的价格档位。见 [Polymarket 协议迁移说明](https://docs.polymarket.com/migrate/polymarket-v2/api-integrations)。
 5. **SDK。** 官方已标注 `py-clob-client-v2` 弃用，建议迁移到统一 SDK。程序当前仍使用锁定的客户端，启用 LIVE 前应核对当时的接口兼容性。 [官方 SDK 仓库](https://github.com/Polymarket/py-clob-client-v2)
 6. **钱包。** 专用于本程序，不在 Polymarket 网页或其他工具手动交易；在 Polymarket 设置 → Trading 中**关闭 “Auto redeem your wins”**，否则官方自动赎回会与本程序赎回冲突，程序会因份额不符而停下等待人工核对。资金地址需持有 pUSD（USDC.e 需先通过官方 Onramp 或网页换成 pUSD），签名地址需持有少量 POL 支付链上手续费。
 7. **TEST 与 LIVE 的成交差异。** TEST 按模拟时看到的盘口成交。LIVE 下单前还要签名、核对链上状态和账户，交易所也可能按市场配置延迟撮合。期间盘口会变化，实盘可能少成交或零成交。TEST 在确认结算后记账，LIVE 对需要广播的赎回支付 POL 手续费，普通市场已证明归零的自有份额可本地核销。两种后台互斥，先跑 TEST，再在通过实盘准备检查后按相同参数核对小额 LIVE 成交和回款。 [Polymarket 下单与撮合](https://docs.polymarket.com/trading/place-orders#place-a-market-order)
 
 ### 结算费用与微额应收
+
+TEST 要求市场正式关闭。V1 核验 `umaResolutionStatus` 已为 `resolved` 或 `settled`，V2 核验 `resolutionStatus` 已为 `resolved`。核对持仓与官方资产 ID、方向后，才按官方 `outcomePrices` 确认应收。除 1/0、0.5/0.5 外，TEST 也接受官方给出的其他互补比例，例如 [LFMP 结算](https://docs.polymarket.com/concepts/last-fair-market-price)的 0.64/0.36。两个比例均须在 0 到 1 之间，精确到微 pUSD，合计为 1。已定案但无法核验的结果会告警并重查，继续保留持仓。盘口和推送通知不能单独触发入账。
 
 普通二元市场中，程序在距离链头至少 32 个区块的同一高度核实两个结果代币的派生身份、原始赔付和钱包份额，并再次核对最新余额。只有持有方向的链上赔付分子严格为零、另一方向余额为零且账本数量一致，才本地核销。未销毁的份额继续按凭证参与钱包对账。普通与增强型负风险市场沿用原链上赎回流程。已有已提交交易继续按原交易哈希和 nonce 核对。
 

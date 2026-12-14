@@ -162,7 +162,13 @@ def facts(config, root, identities, first, last):
         for name in item.get("events", []):
             official = json.loads((root / name).read_text(encoding="utf-8"))
             for event in official if isinstance(official, list) else [official]:
-                normalized = normalize(event, include_independent=True, include_augmented=True)
+                normalized = normalize(
+                    event,
+                    include_independent=True,
+                    include_augmented=True,
+                    include_v2=True,
+                    allow_legacy_ctf=True,
+                )
                 changes[at].extend(
                     token for token in normalized if condition_id(token.condition_id) in identities
                 )
@@ -259,7 +265,7 @@ def records(config, root):
                 for raw in payouts.get(at, []):
                     condition = raw.get("conditionId")
                     pair = tokens_by_condition.get(condition_id(condition))
-                    mapping = resolution(raw, pair[0]) if pair else None
+                    mapping = resolution(raw, pair[0], known_tokens=pair) if pair else None
                     if not mapping or set(mapping) != {t.token_id for t in pair}:
                         raise ValueError("官方结算不完整、身份不匹配或未确认")
                     closed.add(condition_id(condition))
@@ -267,6 +273,7 @@ def records(config, root):
                         "type": "settlement",
                         "atMs": at,
                         "conditionId": condition,
+                        "protocolVersion": pair[0].protocol_version,
                         "payouts": mapping,
                     }
                 if at in manual_gaps:

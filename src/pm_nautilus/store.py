@@ -417,6 +417,7 @@ class Store:
         ]
 
     def save_token(self, token):
+        token.check_mode(self.mode)
         self.db.execute(
             "INSERT INTO tokens VALUES(?,?) ON CONFLICT(token_id) DO UPDATE SET payload=excluded.payload "
             "WHERE tokens.payload != excluded.payload",
@@ -480,6 +481,9 @@ class Store:
         for key in ("independent_market", "augmented_neg_risk"):
             if not data[key]:
                 del data[key]
+        # Keep pre-migration CTF rows byte-identical. V2 is always explicit.
+        if data["protocol_version"] == "v1":
+            del data["protocol_version"]
         raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         if len(raw) > _TOKEN_JSON_MAX_BYTES:
             raise ValueError("代币元数据JSON过大")
@@ -553,6 +557,7 @@ class Store:
             data["category_ids"] = tuple(data["category_ids"])
             data["category_labels"] = tuple(data["category_labels"])
             t = Token(**data)
+            t.check_mode(self.mode)
             out[t.token_id] = t
         return out
 

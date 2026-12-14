@@ -39,6 +39,14 @@ def public_owner(token):
 def test_public_publication_compares_every_token_field_against_frozen_reference():
     original = normalize(event())[0]
     for field in fields(original):
+        if field.name == "protocol_version":
+            # The original CTF-only reference predates protocol identity.
+            # A reused asset ID must never change protocol in place.
+            owner, _ = public_owner(original)
+            with pytest.raises(ValueError, match="协议"):
+                owner.add_tokens([replace(original, protocol_version="v2")])
+            assert owner.tokens[original.token_id] is original
+            continue
         value = getattr(original, field.name)
         if isinstance(value, Fees):
             value = Fees(True, 20_000, 2)

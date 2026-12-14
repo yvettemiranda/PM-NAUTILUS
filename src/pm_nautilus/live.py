@@ -86,7 +86,9 @@ class _ExactBuyOrderBuilder(OrderBuilder):
         return super().get_market_order_amounts(side, amount, price, round_config)
 
 
-def checked_owned_order_result(result, venue: str, token_id: str) -> tuple[set[str], int, str]:
+def checked_owned_order_result(
+    result, venue: str, token_id: str, *, market=None, side=None
+) -> tuple[set[str] | None, int, str]:
     """Only complete venue facts may release an owned order's reservation."""
     if (
         not isinstance(result, dict)
@@ -95,11 +97,18 @@ def checked_owned_order_result(result, venue: str, token_id: str) -> tuple[set[s
     ):
         raise ValueError("订单查询身份不一致")
     try:
-        trades = result["associate_trades"]
+        # Absent is the NEX response, distinct from legacy explicit null/[].
+        # The latter still has the original associated-trade semantics.
+        nex = "associate_trades" not in result
+        trades = result.get("associate_trades")
         value = result["size_matched"]
         status = result["status"]
-        # The official schema permits explicit null for no associated trades;
-        # an absent field is never evidence that there were no fills.
+        if nex and (not market or side not in ("BUY", "SELL")):
+            raise ValueError
+        if market and (nex or "market" in result) and result.get("market") != market:
+            raise ValueError
+        if side and (nex or "side" in result) and result.get("side") != side:
+            raise ValueError
         if trades is not None and (
             not isinstance(trades, list)
             or any(not isinstance(trade, str) or not trade for trade in trades)
@@ -107,8 +116,12 @@ def checked_owned_order_result(result, venue: str, token_id: str) -> tuple[set[s
             raise ValueError
         if not isinstance(value, str) or not value.strip():
             raise ValueError
+        if nex and not re.fullmatch(r"[0-9]+(?:\.[0-9]{1,6}0*)?", value):
+            raise ValueError
         matched = micros(value)
         if matched < 0 or Decimal(value) * SCALE != matched:
+            raise ValueError
+        if nex and not matched and status in ("MATCHED", "FILLED"):
             raise ValueError
         if not isinstance(status, str) or status not in {
             "INVALID",
@@ -125,7 +138,7 @@ def checked_owned_order_result(result, venue: str, token_id: str) -> tuple[set[s
             raise ValueError
     except (KeyError, TypeError, ValueError, ArithmeticError):
         raise ValueError("订单查询成交事实不完整，保留额度与Event锁") from None
-    return set(trades or []), matched, status
+    return (None if nex else set(trades or [])), matched, status
 
 
 def validate_settings(settings):
@@ -498,6 +511,47 @@ class LiveExecution(PolymarketExecutionClient):
                 delivered = True
         return delivered
 
+    def _handle_ws_message(self, raw: bytes):
+        # The pinned native order schema requires associate_trades, even for
+        # an empty list. A NEX order notice only wakes the REST reconciler;
+        # it must not generate a native fill, cancellation or account credit.
+        if b'"order"' in raw and b'"associate_trades"' not in raw:
+            try:
+                notice = msgspec.json.decode(raw)
+            except msgspec.DecodeError:
+                return super()._handle_ws_message(raw)
+            if isinstance(notice, dict) and notice.get("event_type") == "order":
+                venue = notice.get("id")
+                if not isinstance(venue, str) or not venue.strip():
+                    return
+                oid = self._cache.client_order_id(VenueOrderId(venue))
+                i = self.owner.store.intent(oid) if oid else None
+                if (
+                    not i
+                    or i.get("terminal")
+                    or i.get("venue_id") != venue
+                    or i["generation"] != self.owner.store.generation
+                ):
+                    return
+                token = self.owner.tokens[i["token_id"]]
+                try:
+                    _, matched, status = checked_owned_order_result(
+                        notice, venue, token.token_id, market=token.condition_id, side=i["side"]
+                    )
+                except ValueError:
+                    return
+                self._wake_order_sync(oid, (str(notice.get("type")), status, str(matched)))
+                return
+        return super()._handle_ws_message(raw)
+
+    def _wake_order_sync(self, oid, state):
+        if self._ws_order_states.get(str(oid)) != state:
+            self._ws_order_states[str(oid)] = state
+            self._ws_order_states.move_to_end(str(oid))
+            while len(self._ws_order_states) > 2048:
+                self._ws_order_states.popitem(last=False)
+            self._reconcile_requested.set()
+
     def _handle_ws_order_msg(self, msg, wait_for_ack):
         oid = self._cache.client_order_id(VenueOrderId(msg.id))
         i = self.owner.store.intent(oid) if oid else None
@@ -505,12 +559,7 @@ class LiveExecution(PolymarketExecutionClient):
             super()._handle_ws_order_msg(msg, wait_for_ack)
             if i["generation"] == self.owner.store.generation and not i.get("terminal"):
                 state = (str(msg.type), str(msg.status), str(msg.size_matched))
-                if self._ws_order_states.get(str(oid)) != state:
-                    self._ws_order_states[str(oid)] = state
-                    self._ws_order_states.move_to_end(str(oid))
-                    while len(self._ws_order_states) > 2048:
-                        self._ws_order_states.popitem(last=False)
-                    self._reconcile_requested.set()
+                self._wake_order_sync(oid, state)
 
     def _handle_ws_trade_msg(self, msg, wait_for_ack):
         if self.ingest_trade(msg):
@@ -918,6 +967,7 @@ class LiveExecution(PolymarketExecutionClient):
 
     async def _ensure_signing_metadata(self, token):
         """Refresh the public SDK caches when the runtime's official tick changes."""
+        token.check_mode("LIVE")
         expected = (token.tick, token.neg_risk, token.fees)
         lock = self._sdk_term_locks.setdefault(token.condition_id, asyncio.Lock())
         async with lock:
@@ -1220,6 +1270,7 @@ class LiveExecution(PolymarketExecutionClient):
             # Existing SETTLEMENT intents use their separate confirmed-rights path.
             require_market(i["token_id"])
         token = r.tokens[i["token_id"]]
+        token.check_mode("LIVE")
         terms = i.get("outbound_terms")
         if (
             not isinstance(terms, dict)
@@ -1382,6 +1433,9 @@ class LiveExecution(PolymarketExecutionClient):
     async def _sync_owned(self):
         r = self.owner
         intents = r.store.intents(active_only=True)
+        # Only orders already covered at the start of this paginated trade poll
+        # can use it to replace the deprecated associate_trades field.
+        polled = {}
         poll_start = r.now
         if r.store.has_history():
             after_ns = min(
@@ -1392,8 +1446,27 @@ class LiveExecution(PolymarketExecutionClient):
             raw = await asyncio.to_thread(
                 self._http_client.get_trades, params=TradeParams(after=after)
             )
+            if not isinstance(raw, list):
+                raise ValueError("成交查询结果不完整，保留额度与Event锁")
+            polled = {i["venue_id"]: {} for i in intents.values() if i.get("venue_id")}
             for trade in raw:
-                self.ingest_trade(self._decoder_trade_report.decode(msgspec.json.encode(trade)))
+                report = self._decoder_trade_report.decode(msgspec.json.encode(trade))
+                self.ingest_trade(report)
+                if not polled:
+                    continue
+                for venue in report.get_filled_user_order_ids(self._wallet_address, self._api_key):
+                    if venue not in polled:
+                        continue
+                    qty = micros(report.last_qty(venue))
+                    # Reconfirmed trades may have a different transaction hash.
+                    # Their venue ID and executed quantity cannot change.
+                    related = polled[venue]
+                    if not report.id.strip() or related.get(report.id) not in (None, qty):
+                        raise ValueError("成交查询身份或数量不一致，保留额度与Event锁")
+                    if report.status == "CONFIRMED":
+                        related[report.id] = qty
+                    else:
+                        related.setdefault(report.id, None)
             await asyncio.sleep(0)
             r.store.put("last_trade_poll", poll_start)
         queries = []
@@ -1439,7 +1512,7 @@ class LiveExecution(PolymarketExecutionClient):
             if isinstance(result, BaseException):
                 continue
             try:
-                self._apply_owned_order_result(oid, venue, result)
+                self._apply_owned_order_result(oid, venue, result, polled.get(venue))
             except ValueError as exc:
                 self.ready = self.open_orders_clear = False
                 errors.append(exc)
@@ -1450,7 +1523,7 @@ class LiveExecution(PolymarketExecutionClient):
             raise next((exc for exc in errors if not transient_read_error(exc)), errors[0])
         await self._update_account_state()
 
-    def _apply_owned_order_result(self, oid, venue, result):
+    def _apply_owned_order_result(self, oid, venue, result, polled=None):
         r = self.owner
         i = r.store.intent(oid)
         if not i or i.get("terminal") or i["generation"] != r.store.generation:
@@ -1460,7 +1533,15 @@ class LiveExecution(PolymarketExecutionClient):
         o = self._cache.order(ClientOrderId(oid))
         if not result:
             raise ValueError("订单结果不明，保留额度与Event锁")
-        associated, matched, status = checked_owned_order_result(result, venue, i["token_id"])
+        token = r.tokens[i["token_id"]]
+        associated, matched, status = checked_owned_order_result(
+            result, venue, i["token_id"], market=token.condition_id, side=i["side"]
+        )
+        if associated is None and not i.get("nex_order_lookup"):
+            # Never downgrade this order's FAILED semantics on a later poll,
+            # including after a restart or an inconsistent schema response.
+            i["nex_order_lookup"] = True
+            r.store.save_intent(oid, i)
         rows = r.store.order_fills(oid)
         confirmed = {e.info.get("venue_trade_id") for e in rows}
         gross = sum(e.info.get("pm_gross", 0) for e in rows)
@@ -1477,11 +1558,39 @@ class LiveExecution(PolymarketExecutionClient):
             self._invalidate_ledger()
             r.store.put("live_error", str(exc))
             raise
-        # All matched quantity must be represented by finalized venue responses.
-        # Missing/deferred records retain the reservation; never infer zero fill.
-        if (
-            i.get("pending_trades")
-            or not associated.issubset(confirmed | failed.keys())
+        if i.get("pending_trades"):
+            return
+        if i.get("nex_order_lookup"):
+            # NEX FAILED can still become CONFIRMED. Only a complete trade
+            # poll matching the durable confirmed fills and exact size is final.
+            if associated is not None or failed or gross != matched or polled is None:
+                return
+            if (
+                o is None
+                or o.instrument_id != instrument_id(token)
+                or o.side != (OrderSide.BUY if i["side"] == "BUY" else OrderSide.SELL)
+                or self._cache.client_order_id(VenueOrderId(venue)) != o.client_order_id
+            ):
+                raise ValueError("订单查询与原生订单身份不一致，保留额度与Event锁")
+            if len(polled) != len(rows) or len(confirmed) != len(rows):
+                return
+            for row in rows:
+                info = row.info
+                qty = info.get("pm_gross")
+                if (
+                    info.get("confirmation") != "CONFIRMED"
+                    or info.get("pm_generation") != i["generation"]
+                    or row.venue_order_id != VenueOrderId(venue)
+                    or row.instrument_id != o.instrument_id
+                    or row.order_side != o.side
+                    or type(qty) is not int
+                    or qty <= 0
+                    or qty != micros(row.last_qty.as_decimal())
+                    or polled.get(info.get("venue_trade_id")) != qty
+                ):
+                    return
+        elif (
+            not associated.issubset(confirmed | failed.keys())
             or gross + sum(failed.values()) < matched
         ):
             return

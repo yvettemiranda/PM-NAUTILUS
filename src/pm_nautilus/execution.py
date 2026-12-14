@@ -154,6 +154,15 @@ class TestExecution(ExecutionClient):
             self.generate_order_canceled(**common)
         if self.owner.mode == "TEST":
             self.account()
+            observer = getattr(self.owner, "depth_observer", None)
+            if observer is not None and intent["kind"] != "SETTLEMENT":
+                try:
+                    observer.observe(
+                        self.owner, t, o.side == OrderSide.BUY, fills, intent["generation"]
+                    )
+                except Exception:
+                    # A failed sample cannot interfere with native event delivery.
+                    pass
 
     def cancel_order(self, command):
         o = self._cache.order(command.client_order_id)

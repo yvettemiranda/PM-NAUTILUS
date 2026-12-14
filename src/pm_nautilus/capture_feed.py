@@ -446,7 +446,13 @@ class MarketCapture:
         unseen = [runtime.tokens[tid] for tid in payouts if tid not in self.metadata]
         rows = self._metadata_rows(at, unseen) if unseen else []
         rows.append(
-            dict(type="settlement", atMs=at, conditionId=token.condition_id, payouts=dict(payouts))
+            dict(
+                type="settlement",
+                atMs=at,
+                conditionId=token.condition_id,
+                protocolVersion=token.protocol_version,
+                payouts=dict(payouts),
+            )
         )
         if self._record(rows):
             self.settled.add(token.condition_id)

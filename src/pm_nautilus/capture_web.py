@@ -63,12 +63,10 @@ class DayDownload(ArchiveDownload, StreamingResponse):
 
 def capture_router(recorder):
     router = APIRouter(prefix="/api/backtest/capture")
-    exports = 0
-    releasing = asyncio.Lock()
+    releasing = recorder.export_lock if recorder is not None else asyncio.Lock()
 
     def finish_export():
-        nonlocal exports
-        exports -= 1
+        recorder.exports -= 1
 
     def active_recorder():
         if recorder is None:
@@ -105,29 +103,26 @@ def capture_router(recorder):
 
     @router.get("/archives/{name}")
     async def archive(name: str):
-        nonlocal exports
         async with releasing:
             path = active_recorder().archive(name)
             if path is None:
                 raise HTTPException(404, "录制分段不存在")
-            exports += 1
+            recorder.exports += 1
         return SegmentDownload(
             path, finish_export, filename=path.name, media_type="application/gzip"
         )
 
     @router.get("/days/{day}")
     async def download_day(day: str):
-        nonlocal exports
         async with releasing:
             current = active_recorder()
-            paths = (
-                current.archive(row["id"]) for row in current.archives() if archive_day(row) == day
-            )
-            if not DAY.fullmatch(day) or not (
-                files := [path for path in paths if path is not None]
-            ):
+            names = [row["id"] for row in current.archives() if archive_day(row) == day]
+            if not DAY.fullmatch(day) or not names:
                 raise HTTPException(404, "这一天没有已封存的录制分段")
-            exports += 1
+            files = await asyncio.to_thread(lambda: [current.archive(name) for name in names])
+            if any(path is None for path in files):
+                raise HTTPException(409, "部分录制分段不可用，未生成不完整的下载包")
+            recorder.exports += 1
         return DayDownload(
             tar_archives(files),
             finish_export,
@@ -137,15 +132,12 @@ def capture_router(recorder):
 
     @router.post("/release")
     async def release(segment: ReleaseSegment):
-        async with releasing:
-            if exports:
-                raise HTTPException(409, "有录制文件正在下载，请在下载完成后重试")
-            try:
-                await active_recorder().release(segment.id, segment.sha256)
-            except FileNotFoundError:
-                raise HTTPException(404, "录制分段不存在") from None
-            except (ValueError, RuntimeError) as exc:
-                raise HTTPException(409, str(exc)) from None
+        try:
+            await active_recorder().release(segment.id, segment.sha256)
+        except FileNotFoundError:
+            raise HTTPException(404, "录制分段不存在") from None
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(409, str(exc)) from None
         return {"ok": True}
 
     return router

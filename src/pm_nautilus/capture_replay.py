@@ -69,13 +69,17 @@ def _segment_end(row, start, last):
     return identity, end
 
 
-def _inspect(path):
+def _inspect(path, *, max_expanded=None, interrupted=None):
     with gzip.open(path, "rb") as stream:
         start, previous, scope = _segment_header(stream)
         last = start
         baseline = potential_baseline = None
         while True:
+            if interrupted and interrupted():
+                raise TimeoutError("已暂停录制校验")
             _, row = _row(stream)
+            if max_expanded and stream.tell() > max_expanded:
+                raise ValueError("单个录制分段的解压数据超过上限")
             if row is None:
                 raise ValueError("录制文件缺少封存结尾")
             kind = row.get("type")
@@ -260,9 +264,9 @@ def recordings_in(directory):
     directory = Path(directory).resolve(strict=True)
     if not directory.is_dir():
         raise ValueError("录制目录不是文件夹")
-    return sorted(
-        path for path in directory.iterdir() if SEGMENT_NAME.fullmatch(path.name) and path.is_file()
-    )
+    from .capture_archive import catalog, storage_path
+
+    return [storage_path(directory, item) for item in catalog(directory)]
 
 
 def main(argv=None):

@@ -6,7 +6,7 @@
     <meta name="color-scheme" content="light" />
     <title>PM-NAUTILUS</title>
     <meta name="description" content="PM-NAUTILUS TEST and LIVE trading account interface." />
-    <link rel="stylesheet" href="/styles.css?v=20261114-backtest" />
+    <link rel="stylesheet" href="/styles.css?v=20261214-protocol" />
   </head>
   <body>
     <main class="app-shell">
@@ -417,6 +417,18 @@
           ><strong aria-hidden="true">↑</strong></button>
         </div>
 
+        <details id="market-diagnostics" class="market-diagnostics" hidden>
+          <summary>市场与行情诊断 <span id="protocol-summary"></span></summary>
+          <dl>
+            <dt>当前账户</dt><dd id="protocol-holdings"></dd>
+            <dt>目录未收录</dt><dd id="protocol-exclusions"></dd>
+            <dt>策略初筛未通过</dt><dd id="protocol-filters"></dd>
+            <dt>盘口检查</dt><dd id="protocol-quotes"></dd>
+            <dt>行情与结算</dt><dd id="protocol-feed"></dd>
+            <dt>模拟成交观察</dt><dd id="protocol-depth"></dd>
+            <dt>行情录制</dt><dd id="protocol-capture"></dd>
+          </dl>
+        </details>
         <div id="candidates" class="market-list"></div>
 
         <div class="load-more">
@@ -429,6 +441,6 @@
 
       <p id="message" role="status" aria-live="polite"></p>
     </main>
-    <script type="module" src="/app.js?v=20261114-backtest"></script>
+    <script type="module" src="/app.js?v=20261214-protocol"></script>
   </body>
 </html>

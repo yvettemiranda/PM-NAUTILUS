@@ -129,12 +129,16 @@ function syncCaptureDownload() {
 }
 
 function renderCapture(value) {
-  setMessage(captureState, captureStates[value.status] || "录制状态暂不可用。",
-    ["disk_low", "quota_full", "error"].includes(value.status));
+  const notice = value.archiveWarning ? " 归档接近上限或写入受阻，请检查归档空间。" :
+    value.quotaWarning ? " 录制区使用达到 80%，请关注剩余空间。" : "";
+  setMessage(captureState, (captureStates[value.status] || "录制状态暂不可用。") + notice,
+    Boolean(notice) || ["disk_low", "quota_full", "error"].includes(value.status));
   const mib = (bytes) => number.format(Math.round((bytes || 0) / 1048576 * 10) / 10);
   const gaps = value.gapCount ? ` · 本次运行记录 ${count(value.gapCount)} 次录制缺口` : "";
+  const archive = value.archiveEnabled || value.archiveCount
+    ? ` · 同盘归档 ${mib(value.archiveBytes)} / ${mib(value.archiveMaxBytes)} MiB（${count(value.archiveCount)} 段）` : "";
   $("capture-space").textContent = value.enabled
-    ? `使用 ${mib(value.bytes)} / ${mib(value.maxBytes)} MiB · 已封存 ${count(value.sealedCount)} 段${gaps}` : "";
+    ? `录制区 ${mib(value.bytes)} / ${mib(value.maxBytes)} MiB${archive} · 共封存 ${count(value.sealedCount)} 段${gaps}` : "";
   captureSeal.hidden = value.status !== "recording";
   const previouslySelected = captureDate.value;
   const options = (value.days || []).map((day) => {

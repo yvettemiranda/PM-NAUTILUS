@@ -265,6 +265,11 @@ class Runtime:
     def add_tokens(self, tokens, official_tags=None):
         # One metadata commit per scan, not one FULL fsync per discovered token.
         # Unchanged metadata must not repeatedly rebuild native instruments.
+        if not isinstance(tokens, (list, tuple)):
+            tokens = list(tokens)
+        for t in tokens:
+            t.check_mode(self.mode)
+            t.check_update(self.tokens.get(t.token_id))
         with self.store.transaction():
             for t in tokens:
                 if self.tokens.get(t.token_id) == t:
@@ -374,13 +379,23 @@ class Runtime:
         self._eligibility_group_signature = None
         self._eligibility_group_events = None
         settled = set(self.business["settled"])
-        eligible = {
-            tid
-            for tid, t in self._eligibility_candidates()
-            if static_reason(t, self.preferences, now, self.official_tags) is None
-            and t.condition_id not in settled
-            and not self.market_is_unavailable(tid)
-        }
+        eligible = set()
+        reasons = {}
+        by_protocol = {"v1": 0, "v2": 0}
+        for tid, t in self._eligibility_candidates():
+            reason = static_reason(t, self.preferences, now, self.official_tags)
+            if reason is None:
+                if t.condition_id in settled:
+                    reason = "SETTLED"
+                elif self.market_is_unavailable(tid):
+                    reason = "UNAVAILABLE"
+            if reason is None:
+                eligible.add(tid)
+                by_protocol[t.protocol_version] += 1
+            else:
+                reasons[reason] = reasons.get(reason, 0) + 1
+        self.eligibility_rejections = reasons
+        self.eligible_by_protocol = by_protocol
         # Recheck every token and its current/persisted cycle scope on every
         # tick. Exact ordered inputs preserve both dict and member-set order;
         # set equality alone would not prove the same grouping construction.
@@ -928,7 +943,15 @@ class Runtime:
                 else:
                     bid = list(b.bid.external.items())
                     ask = list(b.ask.external.items())
-                p = preview(t, self.preferences, bid, ask, min(cash, remaining), budget)
+                p = preview(
+                    t,
+                    self.preferences,
+                    bid,
+                    ask,
+                    min(cash, remaining),
+                    budget,
+                    quote_counts=getattr(self, "quote_counts", None),
+                )
                 self._preview_cache[tid] = cache_key, p
             # The single BUY decision point for TEST and LIVE: never plan an
             # order the CLOB would reject for being under its $1 minimum.
@@ -1023,6 +1046,7 @@ class Runtime:
     def submit(
         self, t, side, qty, limit, cash=0, kind="TARGET", targets=None, execution_limit=None
     ):
+        t.check_mode(self.mode)
         # Preserve emergency headroom for existing rights and confirmations.
         # A deferred BUY must not create an intent, checkpoint, or native order.
         if side == "BUY" and not self.storage_can_open:

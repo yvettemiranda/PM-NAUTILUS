@@ -21,6 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from .config import Preferences, units
 from .backtest_web import BacktestService, backtest_router
 from .capture import CaptureRecorder
+from .depth_observer import DepthObserver
 from .capture_web import capture_router
 from .test_market import TestMarketHub as PublicMarketHub
 from .test_market import create_market_service as MarketService
@@ -64,8 +65,34 @@ def _test_capture(root, public_data):
     return CaptureRecorder(
         Path(os.getenv("PM_TEST_CAPTURE_DIR") or root / "test-recordings"),
         max_bytes=int(os.getenv("PM_TEST_CAPTURE_MAX_GIB", "4")) * GIB,
+        auto_archive=os.getenv("PM_TEST_CAPTURE_AUTO_ARCHIVE", "").lower() == "true",
         min_free_bytes=int(os.getenv("PM_TEST_CAPTURE_RESERVE_GIB", "12")) * GIB,
     )
+
+
+def capture_summary(recorder):
+    """Expose aggregate capacity and freshness, never paths or internal errors."""
+    keys = (
+        "status",
+        "bytes",
+        "maxBytes",
+        "quotaWarning",
+        "archiveEnabled",
+        "archiveStatus",
+        "archiveBytes",
+        "archiveMaxBytes",
+        "archiveCount",
+        "archiveWarning",
+        "gapCount",
+        "lastWriteMs",
+        "latestSealedMs",
+        "queueDropped",
+    )
+    try:
+        status = recorder.status()
+        return {k: status[k] for k in keys if k in status}
+    except Exception:
+        return {"status": "error"}
 
 
 class _LiveBundleResponse(FileResponse):
@@ -380,6 +407,9 @@ def create_app(data_dir=None, public_data=True, test_clock=None):
             runtime._original_application_start_check = check_start
             runtime._check_start_readiness = check_application_start
         context = test_accounts.attach_runtime(account_id, runtime) if mode == "TEST" else None
+        if mode == "TEST" and public_data:
+            runtime.depth_observer = DepthObserver(runtime.store.generation)
+            runtime.quote_counts = {}
         if context is None or account_id == 1:
             runtimes[mode] = runtime
         if recorder is not None and mode == "TEST" and account_id == 1:
@@ -1063,6 +1093,8 @@ def create_app(data_dir=None, public_data=True, test_clock=None):
             data["liveStrategyStatus"] = live_status
             data["storage"] = storage_view()
             if context is not None:
+                if recorder is not None and number == 1:
+                    data["capture"] = capture_summary(recorder)
                 # Only this TEST account is being displayed. Discovery still
                 # belongs to its shared source; settlement remains per account.
                 data["serviceFreshness"] = {
@@ -1250,6 +1282,8 @@ def create_app(data_dir=None, public_data=True, test_clock=None):
             "marketData": market_data,
             "serviceFreshness": freshness,
         }
+        if recorder is not None:
+            body["capture"] = capture_summary(recorder)
         if active_test_account is not None:
             body.update(
                 activeTestAccountId=active_test_account,

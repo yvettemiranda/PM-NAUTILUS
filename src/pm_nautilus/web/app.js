@@ -92,6 +92,12 @@ const CATEGORY_LABELS_ZH = {
   Art: "艺术",
 };
 const REJECTION_LABELS_ZH = {
+  SCOPE: "市场范围以外", EVENT_INACTIVE: "事件未开放", INACTIVE: "市场未开放",
+  V2_DISABLED: "未启用 V2", UNSUPPORTED_VERSION: "协议版本未知",
+  INVALID_IDENTITY: "标识不完整", INVALID_FEES: "费率信息异常", INVALID_TIME: "日期异常",
+  UNSUPPORTED_TICK: "不支持的报价步长", INVALID_MINIMUM: "最小订单异常",
+  INVALID_METADATA: "资料不完整", SETTLED: "已结算", UNAVAILABLE: "不可交易",
+  CLOSED: "已关闭或超出范围",
   RESULT_COUNT: "结果数",
   CATEGORY: "类别",
   GAME_START: "比赛已开始",
@@ -102,6 +108,7 @@ const REJECTION_LABELS_ZH = {
   PROGRESS_BELOW_ZERO: "尚未开始",
   PROGRESS_ABOVE_MAX: "进度超限",
   BOOK_NOT_READY: "盘口未就绪",
+  QUOTE_PASS: "报价通过",
   ASK_MISSING: "无卖盘",
   ASK_BELOW_MIN: "买价过低",
   ASK_ABOVE_MAX: "买价过高",
@@ -1160,6 +1167,59 @@ function renderCandidates() {
   }
 }
 
+function renderMarketDiagnostics(dashboard) {
+  const panel = $("#market-diagnostics");
+  if (!panel) return;
+  const scan = dashboard?.marketScan;
+  const d = scan?.diagnostics;
+  panel.hidden = dashboard?.executionMode !== "TEST" || !d?.byProtocol ||
+    Boolean(dashboard.testExecutionSuspended || dashboard.testAccountCold);
+  if (panel.hidden) return;
+  const summary = $("#protocol-summary");
+  const counts = scan.discoveryCounts;
+  const cap = dashboard.capture;
+  const warn = cap?.archiveWarning || cap?.quotaWarning ||
+    ["disk_low", "error", "quota_full"].includes(cap?.status);
+  const alerts = [warn && "录制空间或状态需检查", d.settlementError && "结算待核查"].filter(Boolean);
+  const directory = counts
+    ? `上次全量收录 V1 ${formatCount(counts.ACCEPTED_V1)} · V2 ${formatCount(counts.ACCEPTED_V2)}`
+    : "等待完整目录";
+  summary.textContent = [directory, ...alerts].join(" · ");
+  summary.classList.toggle("has-warning", Boolean(alerts.length));
+  const reasons = (items) => Object.entries(items ?? {})
+    .filter(([key, count]) => !key.startsWith("ACCEPTED_") && count > 0)
+    .sort((a, b) => b[1] - a[1])
+    .map(([key, count]) => `${REJECTION_LABELS_ZH[key] || key} ${formatCount(count)}`)
+    .join("、") || "暂无";
+  $("#protocol-exclusions").textContent = reasons(counts) + "（按市场条目）";
+  $("#protocol-quotes").textContent = reasons(d.quoteCounts) + "（本次运行重新计算报价的次数，同一合约可多次计入）";
+  $("#protocol-filters").textContent = reasons(d.rejectionCounts) + "（按合约方向，暂停时仅检查在管仓位与订单）";
+  const versions = ["v1", "v2"];
+  $("#protocol-holdings").textContent = versions.map(v => {
+    const g = d.byProtocol[v] || {};
+    return `${v.toUpperCase()}  初筛通过 ${formatCount(g.eligibleTokens)} 个方向 · 持仓 ${formatCount(g.positions)} 笔 · 成本 ${formatMoney(g.cost)} · 已估价部分浮盈亏 ${formatMoney(g.knownUnrealizedPnl, true)} · 待估价 ${formatCount(g.unpriced)} 笔`;
+  }).join("\n");
+  const f = d.streams?.feed || {};
+  $("#protocol-feed").textContent = [
+    `本次运行 · 序列缺口 ${formatCount(f.sequenceGaps)} · 换代 ${formatCount(f.epochChanges)} · 请求重订 ${formatCount(f.resyncRequests)} · 已恢复 ${formatCount(f.recoveredBooks)}`,
+    `新市场通知 ${formatCount(f.newMarketHints)} · 结算通知 ${formatCount(f.resolvedHints)}`,
+    d.settlementError && "最近一次结算核验未完成，等待重查",
+  ].filter(Boolean).join("\n");
+  const obs = d.depthObservation;
+  $("#protocol-depth").textContent = obs ? [
+    ...versions.map(v => {
+      const row = obs.byProtocol[v] || {};
+      return `${v.toUpperCase()}  成交买单 ${formatCount(row.buy)} · 成交卖单 ${formatCount(row.sell)} · 未成交 ${formatCount(row.noFill)} · 深度充足 ${formatCount(row.covered)} · 不足 ${formatCount(row.insufficient)} · 未知 ${formatCount(row.unknown)} · 待查 ${formatCount(row.pending)}`;
+    }),
+    `本次运行按订单统计，成交 ${obs.delayMs} 毫秒后复查同价或更优公开深度。仅供观察，无法推断实盘成交。`,
+  ].join("\n") : "暂无样本";
+  const size = n => (Number(n || 0) / 1073741824).toFixed(2);
+  const states = {recording:"录制中", idle:"空闲", ready:"就绪", disk_low:"磁盘不足", quota_full:"配额用尽", error:"异常", ok:"正常", full:"归档已满", starting:"启动中"};
+  $("#protocol-capture").textContent = cap
+    ? `${states[cap.status] || cap.status} · 录制区 ${size(cap.bytes)} / ${size(cap.maxBytes)} GiB · 同盘归档 ${size(cap.archiveBytes)} / ${size(cap.archiveMaxBytes)} GiB（${cap.archiveEnabled ? states[cap.archiveStatus] || cap.archiveStatus : "未启用"}）· 本次缺口 ${formatCount(cap.gapCount)} 次`
+    : "仅在 TEST 1 开启录制后显示";
+}
+
 function renderScanStatus(status) {
   const element = $("#scan-refresh-state");
   if (testExecutionSuspended()) {
@@ -1366,6 +1426,7 @@ function applyDashboard(dashboard) {
   renderPositions(dashboard.positions);
   renderCandidates();
   renderScanStatus(dashboard.marketScan);
+  renderMarketDiagnostics(dashboard);
   renderPreferences(dashboard.preferences, dashboard.strategy);
   renderStatus();
   if (ui.performance?.generation !== dashboard.generation) { ui.performance = null; ui.performanceAt = 0; drawCurve(); }
@@ -1733,6 +1794,7 @@ function clearCurrentView({ responseError = null } = {}) {
   ui.positionsExpanded = false;
   resetCurveView();
   ui.positionSnapshot = null;
+  renderMarketDiagnostics(null);
   ui.dashboard = null; ui.dashboardAt = 0; ui.dashboardError = responseError; ui.strategyStatus = "STOPPED"; ui.preferences = null;
   ui.events = []; ui.candidateCount = 0; ui.displayCandidateCount = 0; ui.staleCandidateCount = 0;
   ui.performance = null; ui.performanceAt = 0; ui.performanceError = null; ui.recordLimit = 20; ui.recordCursor = null; ui.recordHead = null; ui.recordGeneration = null;

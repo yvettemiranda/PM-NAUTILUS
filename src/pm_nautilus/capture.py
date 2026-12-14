@@ -10,6 +10,7 @@ import secrets
 import stat
 import time
 import zlib
+from bisect import bisect_left
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,6 +26,9 @@ WRITE_ROWS = 2048
 WRITE_INTERVAL = 0.25
 GZIP_LEVEL = 4
 DISK_CHECK_INTERVAL = 15
+ARCHIVE_INTERVAL = 30
+ARCHIVE_MAX_BYTES = 8 * GIB
+ARCHIVE_MAX_SEGMENTS = 8192
 MAX_TIME_MS = 4_102_444_800_000
 ARCHIVE_NAME = re.compile(r"(?P<start>[0-9]{13})-(?P<end>[0-9]{13})-[0-9a-f]{12}\.ndjson\.gz")
 PART_NAME = re.compile(r"\.capture-[0-9a-f]{12}\.part")
@@ -40,6 +44,7 @@ class Archive:
     bytes: int
     start_ms: int
     end_ms: int
+    archived: bool = False
 
     def public(self):
         return {
@@ -113,6 +118,7 @@ class CaptureRecorder:
         max_queue_bytes=16 * MIB,
         segment_seconds=900,
         segment_bytes=32 * MIB,
+        auto_archive=False,
     ):
         if (
             min(max_bytes, max_queue_bytes, segment_seconds, segment_bytes) <= 0
@@ -127,6 +133,16 @@ class CaptureRecorder:
         self.max_queue_bytes = max_queue_bytes
         self.segment_seconds = segment_seconds
         self.segment_bytes = segment_bytes
+        self.auto_archive = auto_archive
+        self.archive_max_bytes = ARCHIVE_MAX_BYTES
+        self._archive_status = "idle"
+        self._archive_run = None
+        self._archive_stop = asyncio.Event()
+        self._archive_task = None
+        self._archive_count = self._archive_bytes = 0
+        self._latest_archive_count = self._latest_archive_bytes = 0
+        self.export_lock = asyncio.Lock()
+        self.exports = 0
 
         self.epoch = 0
         self._queue = deque()
@@ -154,7 +170,7 @@ class CaptureRecorder:
         self._active = None
         self._sealed_bytes = 0
         self._previous_archive = None
-        self._disk_deadline = 0
+        self._disk_deadline = self._disk_budget = 0
         self._encoder = msgspec.json.Encoder()
 
     @property
@@ -179,6 +195,22 @@ class CaptureRecorder:
             "status": self._activity if self._state == "ready" else self._state,
             "bytes": self._latest_bytes,
             "maxBytes": self.max_bytes,
+            "remainingBytes": max(0, self.max_bytes - self._latest_bytes),
+            "quotaWarning": self._state == "quota_full"
+            or self._latest_bytes * 5 >= self.max_bytes * 4,
+            "archiveEnabled": self.auto_archive,
+            "archiveStatus": self._archive_status,
+            "archiveBytes": self._latest_archive_bytes,
+            "archiveMaxBytes": self.archive_max_bytes,
+            "archiveCount": self._latest_archive_count,
+            "archiveMaxCount": ARCHIVE_MAX_SEGMENTS,
+            "latestSealedMs": self._latest_catalog[-1].end_ms if self._latest_catalog else None,
+            "archiveLastRunMs": self._archive_run,
+            "archiveWarning": (
+                self._archive_status in {"full", "error", "disk_low"}
+                or self._latest_archive_bytes * 5 >= self.archive_max_bytes * 4
+                or self._latest_archive_count * 5 >= ARCHIVE_MAX_SEGMENTS * 4
+            ),
             "queueBytes": self._queue_bytes,
             "maxQueueBytes": self.max_queue_bytes,
             "queueDropped": self._queue_dropped,
@@ -194,12 +226,16 @@ class CaptureRecorder:
     def archive(self, identifier):
         if type(identifier) is not str or not ARCHIVE_NAME.fullmatch(identifier):
             return None
-        if not any(item.id == identifier for item in self._latest_catalog):
+        from .capture_archive import storage_path
+
+        rows = self._latest_catalog
+        index = bisect_left(rows, identifier, key=lambda row: row.id)
+        if index >= len(rows) or rows[index].id != identifier:
             return None
-        path = self.path / identifier
         try:
+            path = storage_path(self.path, rows[index])
             return path if stat.S_ISREG(path.lstat().st_mode) else None
-        except FileNotFoundError:
+        except (OSError, ValueError):
             return None
 
     def submit(self, record):
@@ -262,12 +298,15 @@ class CaptureRecorder:
         """Free a sealed local copy after checking the caller's downloaded checksum."""
         if type(sha256) is not str or not CHECKSUM.fullmatch(sha256):
             raise ValueError("SHA-256 须为 64 位小写十六进制")
-        if self.archive(identifier) is None:
-            raise FileNotFoundError("采集分段不存在")
-        try:
-            await self._io(self._release, identifier, sha256)
-        finally:
-            self._wake.set()
+        async with self.export_lock:
+            if self.exports:
+                raise ValueError("有录制文件正在下载，请在下载完成后重试")
+            if self.archive(identifier) is None:
+                raise FileNotFoundError("采集分段不存在")
+            try:
+                await self._io(self._release, identifier, sha256)
+            finally:
+                self._wake.set()
 
     async def _owned_io(self, function, *args):
         task = asyncio.create_task(asyncio.to_thread(function, *args))
@@ -303,6 +342,8 @@ class CaptureRecorder:
 
     def _refresh_view(self):
         self._latest_catalog = self._catalog
+        self._latest_archive_count = self._archive_count
+        self._latest_archive_bytes = self._archive_bytes
         self._latest_bytes = self._sealed_bytes + (self._active.bytes if self._active else 0)
 
     async def _io(self, function, *args):
@@ -328,6 +369,8 @@ class CaptureRecorder:
             await self._io(self._prepare)
             if self._catalog:
                 self._last_accepted = self._catalog[-1].end_ms
+            if self.auto_archive:
+                self._archive_task = asyncio.create_task(self._archive_loop())
             next_probe = 0
             probe_bytes = 1
             while not self._closing or self._queue:
@@ -403,6 +446,9 @@ class CaptureRecorder:
             log.warning("TEST recording stopped: %s", self._error)
             self._discard_queue()
         finally:
+            self._archive_stop.set()
+            if self._archive_task is not None:
+                await self._archive_task
             try:
                 await self._io(self._finish)
             except OSError as exc:
@@ -422,34 +468,102 @@ class CaptureRecorder:
             size += part.bytes
         return records, size
 
-    def _prepare(self):
-        self.path.mkdir(parents=True, mode=0o700, exist_ok=True)
+    def _prepare(self, *, offline=False):
+        from .capture_archive import catalog
+
+        if not offline:
+            self.path.mkdir(parents=True, mode=0o700, exist_ok=True)
         if self.path.is_symlink() or not self.path.is_dir():
             raise OSError("invalid TEST recording directory")
-        self._lock_file = (self.path / ".capture.lock").open("ab")
+        lock = os.open(
+            self.path / ".capture.lock",
+            os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o600,
+        )
+        if not stat.S_ISREG(os.fstat(lock).st_mode):
+            os.close(lock)
+            raise OSError("无效的录制锁文件")
+        self._lock_file = os.fdopen(lock, "ab")
         try:
             fcntl.flock(self._lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             self._lock_file.close()
             self._lock_file = None
             raise
-        catalog = []
-        for path in self.path.iterdir():
-            info = path.lstat()
-            if PART_NAME.fullmatch(path.name) and stat.S_ISREG(info.st_mode):
-                path.unlink()
-                continue
-            match = ARCHIVE_NAME.fullmatch(path.name)
-            if match and stat.S_ISREG(info.st_mode):
-                first, last = int(match["start"]), int(match["end"])
-                if not 0 < first <= last <= MAX_TIME_MS:
-                    continue
-                item = Archive(path.name, info.st_size, first, last)
-                catalog.append(item)
-                self._sealed_bytes += item.bytes
-        self._catalog = tuple(sorted(catalog, key=lambda row: row.id))
+        if not offline:
+            for path in self.path.iterdir():
+                if PART_NAME.fullmatch(path.name) and stat.S_ISREG(path.lstat().st_mode):
+                    path.unlink()
+        self._catalog = catalog(self.path)
+        self._archive_count = sum(item.archived for item in self._catalog)
+        self._archive_bytes = sum(item.bytes for item in self._catalog if item.archived)
+        self._sealed_bytes = sum(item.bytes for item in self._catalog if not item.archived)
         if self._catalog:
             self._previous_archive = self._catalog[-1]
+
+    async def _archive_loop(self):
+        # A slow or corrupt segment must not block the writer or the trading event loop.
+        while not self._archive_stop.is_set():
+            interval = ARCHIVE_INTERVAL
+            if self._latest_bytes * 4 >= self.max_bytes * 3 or self._state == "quota_full":
+                try:
+                    await self._archive_one()
+                except Exception as exc:
+                    if self._archive_stop.is_set():
+                        break
+                    if self._archive_status != "error":
+                        log.warning("TEST capture archive deferred: %s", type(exc).__name__)
+                    self._archive_status = "error"
+                    interval = 15 * 60
+            try:
+                await asyncio.wait_for(self._archive_stop.wait(), timeout=interval)
+            except TimeoutError:
+                pass
+
+    async def _archive_one(self):
+        from .capture_archive import verify
+
+        self._archive_run = time.time_ns() // 1_000_000
+        item = next((row for row in self._latest_catalog if not row.archived), None)
+        if not item or self.exports:
+            return False
+        if (
+            self._latest_archive_bytes + item.bytes > self.archive_max_bytes
+            or self._latest_archive_count >= ARCHIVE_MAX_SEGMENTS
+        ):
+            self._archive_status = "full"
+            return False
+        if not await self._owned_io(self._disk_available, MIB):
+            self._archive_status = "disk_low"
+            return False
+        # No writer lock during decompression, CRC and SHA-256 checks.
+        verified = await self._owned_io(verify, self.path, item, self._archive_stop.is_set)
+        async with self.export_lock:
+            if self.exports or self._archive_stop.is_set() or item not in self._latest_catalog:
+                return False
+            if not await self._io(self._publish_archive, item, verified):
+                self._archive_status = "disk_low"
+                return False
+        self._archive_status = "ok"
+        self._wake.set()
+        return True
+
+    def _publish_archive(self, item, verified):
+        from .capture_archive import publish
+
+        if not self._disk_available(MIB):
+            return False
+        index = self._catalog.index(item)
+        updated = Archive(item.id, item.bytes, item.start_ms, item.end_ms, True)
+        catalog = (*self._catalog[:index], updated, *self._catalog[index + 1 :])
+        publish(self.path, item, verified)
+        self._sealed_bytes -= item.bytes
+        self._archive_bytes += item.bytes
+        self._archive_count += 1
+        self._catalog = catalog
+        self._disk_deadline = 0
+        self._sync_directory()
+        return True
 
     def _available(self, needed=1):
         if (
@@ -458,19 +572,25 @@ class CaptureRecorder:
         ):
             raise CapturePressure("quota_full", needed)
         now = time.monotonic()
-        if now < self._disk_deadline:
-            return
+        if now >= self._disk_deadline or self._disk_budget < needed:
+            self._disk_budget = self._disk_headroom()
+            if self._disk_budget < needed:
+                raise CapturePressure("disk_low", needed)
+            self._disk_deadline = now + DISK_CHECK_INTERVAL
+        # Debit every batch, including the reserved footer, between statvfs calls.
+        self._disk_budget -= needed
+
+    def _disk_available(self, needed):
+        return self._disk_headroom() >= needed
+
+    def _disk_headroom(self):
         volume = os.statvfs(self.path)
         block = volume.f_frsize or volume.f_bsize
         total = volume.f_blocks * block
         free = volume.f_bavail * block
-        if (
-            block <= 0
-            or free - needed < max(self.min_free_bytes, total * self.min_free_percent / 100)
-            or (volume.f_files > 0 and volume.f_favail <= 5000)
-        ):
-            raise CapturePressure("disk_low", needed)
-        self._disk_deadline = now + DISK_CHECK_INTERVAL
+        if block <= 0 or (volume.f_files > 0 and volume.f_favail <= 5000):
+            return 0
+        return free - max(self.min_free_bytes, total * self.min_free_percent / 100)
 
     def _json_line(self, value):
         encoded = self._encoder.encode(value)
@@ -601,8 +721,8 @@ class CaptureRecorder:
         stage.stream.close()
         stage.path.unlink(missing_ok=True)
 
-    def _sync_directory(self):
-        fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY)
+    def _sync_directory(self, folder=None):
+        fd = os.open(folder or self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             os.fsync(fd)
         finally:
@@ -621,8 +741,11 @@ class CaptureRecorder:
     def _release(self, identifier, sha256):
         if not self._catalog or self._catalog[0].id != identifier:
             raise ValueError("请从最早的采集分段依次释放空间")
-        path = self.path / identifier
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        from .capture_archive import COLD_DIR, storage_path
+
+        item = self._catalog[0]
+        path = storage_path(self.path, item)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as source:
             info = os.fstat(source.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_size != self._catalog[0].bytes:
@@ -634,8 +757,20 @@ class CaptureRecorder:
             current = path.lstat()
             if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
                 raise ValueError("采集分段已换位，请重新校验")
+        if not item.archived and (self.path / COLD_DIR / identifier).exists():
+            raise ValueError("归档尚未完成，暂不能释放")
         path.unlink()
-        self._sealed_bytes -= self._catalog[0].bytes
+        if item.archived:
+            self._archive_bytes -= item.bytes
+            self._archive_count -= 1
+            if self._archive_status == "full":
+                self._archive_status = "idle"
+        else:
+            self._sealed_bytes -= item.bytes
         self._catalog = self._catalog[1:]
         self._disk_deadline = 0
-        self._sync_directory()
+        if item.archived:
+            path.with_name(path.name + ".sha256").unlink(missing_ok=True)
+            self._sync_directory(path.parent)
+        else:
+            self._sync_directory()

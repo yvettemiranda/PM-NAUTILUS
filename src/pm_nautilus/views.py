@@ -76,7 +76,7 @@ def token_view(r, t):
     }
 
 
-def portfolio_view(r, position_limit=None):
+def portfolio_view(r, position_limit=None, *, protocols=None):
     positions = []
     valued_rows = []
     unvalued_rows = []
@@ -123,6 +123,14 @@ def portfolio_view(r, position_limit=None):
             unpriced_costs += c["cost"]
         else:
             known_costs += c["cost"]
+        if protocols is not None:
+            group = protocols[t.protocol_version]
+            group["positions"] += 1
+            group["cost"] += c["cost"]
+            if value is None:
+                group["unpriced"] += 1
+            else:
+                group["knownUnrealizedPnl"] += value - c["cost"]
         # Classify only for display. A small first fill can still accumulate,
         # and an unfinished order can still change the remaining rights.
         residual = False
@@ -227,7 +235,15 @@ def dashboard(
     if limit and test_preview is not None:
         test_preview()
     pending_previews = r.test_market_pending_events() if test_preview is not None else ()
-    positions, portfolio = portfolio_view(r, position_limit)
+    protocols = {
+        version: {"positions": 0, "cost": 0, "knownUnrealizedPnl": 0, "unpriced": 0}
+        for version in ("v1", "v2")
+    }
+    positions, portfolio = portfolio_view(r, position_limit, protocols=protocols)
+    for version, group in protocols.items():
+        group["cost"] = units(group["cost"])
+        group["knownUnrealizedPnl"] = units(group["knownUnrealizedPnl"])
+        group["eligibleTokens"] = getattr(r, "eligible_by_protocol", {}).get(version, 0)
     settled = set(r.business["settled"])
     position_cycles = [
         c
@@ -331,11 +347,19 @@ def dashboard(
             }
         )
     scan = dict(service.scan_status) if service else r.store.get("scan", {})
+    generation = r.store.generation
     diagnostics = {
+        "byProtocol": protocols,
+        "rejectionCounts": getattr(r, "eligibility_rejections", {}),
+        "quoteCounts": dict(getattr(r, "quote_counts", {})),
+        "settlementError": r.store.get("settlement_error"),
         "availableCategories": service.categories if service else r.store.get("categories", []),
         "eventCount": scan.get("eventCountScanned", 0),
         "streams": service.stream_diagnostics() if service else None,
     }
+    observer = getattr(r, "depth_observer", None)
+    if observer is not None:
+        diagnostics["depthObservation"] = observer.snapshot(generation)
     if not compact_diagnostics:
         diagnostics["pendingEvents"] = [
             {k: e[k] for k in ("eventId", "pendingReason", "missingBookTokenIds")}
@@ -355,7 +379,7 @@ def dashboard(
     )
     return {
         "version": "0.1.0",
-        "generation": r.store.generation,
+        "generation": generation,
         "updatedAt": datetime.now(timezone.utc).isoformat(),
         "executionMode": r.mode,
         "liveExecutionEnabled": live_enabled,

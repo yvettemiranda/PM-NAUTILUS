@@ -15,6 +15,7 @@ from nautilus_trader.trading.strategy import Strategy
 
 from .config import SCALE, Preferences, micros
 from .execution import TestExecution
+from .metadata_recovery import business_token_ids, check_metadata
 from .order_terms import normalize_sell, OrderTermsError, sell_minimum
 from .native import Native, instrument_id, make_instrument, quantity, price
 from .rules import (
@@ -145,13 +146,19 @@ class Runtime:
         self.market_recovering = set()
         self.store = Store(path, mode)
         self.mode = mode
-        self.preferences = Preferences(**self.store.get("preferences"))
-        self.tokens = TokenRegistry(self.store.tokens(active_only=True))
+        try:
+            self.preferences = Preferences(**self.store.get("preferences"))
+            self.business = self.store.get("business")
+            self.tokens = TokenRegistry(self.store.tokens(active_only=True))
+            check_metadata(self.store, self.business, self.tokens, restore=True)
+            self.official_tags = set(self.store.get("official_tags", []))
+        except BaseException:
+            # No native engine or LIVE client may be created on a broken ledger.
+            self.store.close()
+            raise
         from .store import BookCache
 
         self.books = BookCache(self.store)
-        self.business = self.store.get("business")
-        self.official_tags = set(self.store.get("official_tags", []))
         self.monitored = set()
         self.events = {}
         self._eligibility_group_signature = None
@@ -263,26 +270,46 @@ class Runtime:
         return reserved
 
     def add_tokens(self, tokens, official_tags=None):
-        # One metadata commit per scan, not one FULL fsync per discovered token.
-        # Unchanged metadata must not repeatedly rebuild native instruments.
-        if not isinstance(tokens, (list, tuple)):
-            tokens = list(tokens)
+        # Stage only differences. A later duplicate must respect the identity
+        # of earlier rows, but only its final state needs publishing.
+        changed = {}
         for t in tokens:
+            tid = t.token_id
             t.check_mode(self.mode)
-            t.check_update(self.tokens.get(t.token_id))
-        with self.store.transaction():
-            for t in tokens:
-                if self.tokens.get(t.token_id) == t:
-                    continue
-                self.tokens[t.token_id] = t
-                self.store.save_token(t)
+            current = self.tokens.get(tid)
+            t.check_update(changed.get(tid, current))
+            if current != t:
+                changed[tid] = t
+            elif tid in changed:
+                del changed[tid]
+        tags = self.official_tags if official_tags is None else set(official_tags)
+        if changed or tags != self.official_tags:
+            # Eviction from the registry does not retire a persisted identity.
+            cold = (tid for tid in changed if tid not in self.tokens)
+            with self.store.transaction():
+                for tid, previous in self.store.tokens_by_id(cold):
+                    changed[tid].check_update(previous)
+                for t in changed.values():
+                    self.store.save_token(t)
+                if tags != self.official_tags:
+                    self.store.put("official_tags", sorted(tags))
+
+        # Only committed data may reach the condition index or Nautilus. A
+        # native publication can have partial effects and cannot be rolled back.
+        try:
+            for tid, t in changed.items():
+                self.tokens[tid] = t
+            self.official_tags = tags
+            for t in changed.values():
                 self.dirty.add(self.cycle_id(t))
                 if str(instrument_id(t)) in self.instrument_tokens:
                     self.native.data.process(make_instrument(t))
-        if official_tags is not None:
-            self.official_tags = set(official_tags)
-            self.store.put("official_tags", sorted(self.official_tags))
-        self.refresh_eligibility()
+            self.refresh_eligibility()
+        except BaseException as exc:
+            self.faulted = self.faulted or f"合约元数据发布失败，等待重启: {type(exc).__name__}"
+            self._start_epoch += 1
+            self.store.put("status", "PAUSED")
+            raise
         capture = getattr(self, "capture_observer", None)
         if capture is not None:
             capture.observe("sync", True, True, drain=False)
@@ -501,9 +528,6 @@ class Runtime:
             for iid, tid in self.instrument_tokens.items()
             if tid not in self.monitored and tid not in historical
         ]
-        for iid, tid in stale_instruments:
-            self.native.cache.purge_instrument(instrument_id(self.tokens[tid]))
-            del self.instrument_tokens[iid]
         # Every full subscription plan calls this for every account, several
         # times a second while a discovery scan is in flight. Collect only the
         # stale IDs from the live mapping: copying all (id, token) pairs first
@@ -515,8 +539,17 @@ class Runtime:
             for tid, token in self.tokens.items()
             if not token.open and tid not in self.monitored and tid not in historical
         ]
+        # A legacy business row may have no matching historical order. Only
+        # check these extra owners when there is actually something to evict.
+        if (stale_instruments or stale) and getattr(self, "business", None):
+            historical.update(business_token_ids(self.business))
+        for iid, tid in stale_instruments:
+            if tid not in historical:
+                self.native.cache.purge_instrument(instrument_id(self.tokens[tid]))
+                del self.instrument_tokens[iid]
         for tid in stale:
-            del self.tokens[tid]
+            if tid not in historical:
+                del self.tokens[tid]
 
     def book(self, token_id, bids, asks, timestamp=None, *, drain=True):
         b = self.books[token_id]
@@ -1047,6 +1080,8 @@ class Runtime:
         self, t, side, qty, limit, cash=0, kind="TARGET", targets=None, execution_limit=None
     ):
         t.check_mode(self.mode)
+        if self.faulted:
+            return None
         # Preserve emergency headroom for existing rights and confirmations.
         # A deferred BUY must not create an intent, checkpoint, or native order.
         if side == "BUY" and not self.storage_can_open:
@@ -1233,7 +1268,7 @@ class Runtime:
         return count
 
     def validate(self):
-        return self._validate(self.store.db.execute("PRAGMA integrity_check").fetchone()[0] == "ok")
+        return self._validate(self.store.check_integrity(self.store.db))
 
     async def validate_async(self):
         generation = self.store.generation
@@ -1256,6 +1291,11 @@ class Runtime:
             errors.append(self.business["recovery_error"])
         if not integrity:
             errors.append("SQLite integrity")
+        try:
+            check_metadata(self.store, self.business, self.tokens)
+        except (ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+            errors.append(f"合约元数据核对失败: {exc}")
+            return {"ok": False, "errors": errors, "mode": self.mode}
         for eid, c in self.business["cycles"].items():
             t = self.tokens[c["token_id"]]
             positions = self.native.cache.positions_open(instrument_id=instrument_id(t))

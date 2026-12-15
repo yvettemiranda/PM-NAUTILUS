@@ -109,7 +109,7 @@ class Native:
         strategy.register(self.trader_id, self.portfolio, self.bus, self.cache, self.clock)
         self.execution.register_oms_type(strategy)
         self.execution.register_client(client)
-        for tid in {i["token_id"] for i in self.owner.store.intents().values()}:
+        for tid in self.owner.store.historical_token_ids():
             self.ensure_instrument(self.owner.tokens[tid])
         # Initialize native order cache and rebuild positions by replaying canonical
         # native execution events. PM projection runs only after framework recovery.

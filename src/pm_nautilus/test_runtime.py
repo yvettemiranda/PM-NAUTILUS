@@ -117,9 +117,10 @@ class TestRuntime(Runtime):
 
     def add_tokens(self, tokens, official_tags=None):
         # Shared-feed planning may cache unchanged consumers. Metadata/tick
-        # delivery invalidates that plan even when eligibility stays unchanged.
+        # delivery invalidates that plan only after a successful commit.
+        result = super().add_tokens(tokens, official_tags)
         self.test_market_epoch += 1
-        return super().add_tokens(tokens, official_tags)
+        return result
 
     def refresh_eligibility(self):
         previous = self.monitored

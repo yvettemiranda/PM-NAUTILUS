@@ -11,6 +11,7 @@ from contextlib import closing, contextmanager
 from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
+from itertools import batched
 from pathlib import Path
 from threading import Event
 from uuid import uuid4
@@ -540,25 +541,39 @@ class Store:
         return result
 
     def tokens(self, active_only=False):
-        out = {}
         # The partial index reads only open metadata; separate historical lookups
         # retain all execution identities without scanning cold discovery JSON.
         query = _ACTIVE_TOKENS_SQL if active_only else "SELECT token_id,payload FROM tokens"
-        for row in self.db.execute(query):
-            if self.mode == "TEST":
-                from .test_metadata import decode_test_token
+        return self._decode_tokens(self.db.execute(query))
 
-                out[row[0]] = decode_test_token(row[0], row[1], self.decode_token_payload)
-                continue
-            data = self.decode_token_payload(row[1])
-            if data["token_id"] != row[0]:
+    def tokens_by_id(self, token_ids):
+        """Look up exact identities, including closed rows outside the hot index."""
+        for batch in batched(token_ids, 256):
+            params = ",".join("?" for _ in batch)
+            rows = self.db.execute(
+                f"SELECT token_id,payload FROM tokens WHERE token_id IN ({params})", batch
+            )
+            yield from self._decode_tokens(rows).items()
+
+    def _decode_tokens(self, rows):
+        if self.mode == "TEST":
+            from .test_metadata import decode_test_token
+
+            return {
+                tid: decode_test_token(tid, payload, self.decode_token_payload)
+                for tid, payload in rows
+            }
+        out = {}
+        for tid, payload in rows:
+            data = self.decode_token_payload(payload)
+            if data["token_id"] != tid:
                 raise ValueError("代币元数据身份与主键不一致")
             data["fees"] = Fees(**data["fees"])
             data["category_ids"] = tuple(data["category_ids"])
             data["category_labels"] = tuple(data["category_labels"])
             t = Token(**data)
             t.check_mode(self.mode)
-            out[t.token_id] = t
+            out[tid] = t
         return out
 
     def save_book(self, token_id, book):
@@ -586,8 +601,9 @@ class Store:
         return json.loads(r[0]) if r else None
 
     def save_intent(self, order_id, payload):
-        self.db.execute(
-            "INSERT INTO intents VALUES(?,?,?,?,?) ON CONFLICT(order_id) DO UPDATE SET payload=excluded.payload",
+        saved = self.db.execute(
+            "INSERT INTO intents VALUES(?,?,?,?,?) ON CONFLICT(order_id) DO UPDATE "
+            "SET payload=excluded.payload WHERE intents.token_id=excluded.token_id",
             (
                 str(order_id),
                 payload["event_id"],
@@ -596,10 +612,21 @@ class Store:
                 json.dumps(payload),
             ),
         )
+        if saved.rowcount != 1:
+            raise ValueError("订单引用的合约元数据身份发生改变")
 
     def historical_token_ids(self):
         """Read committed order ownership without decoding historical orders."""
         return {row[0] for row in self.db.execute("SELECT DISTINCT token_id FROM intents")}
+
+    @staticmethod
+    def intent_tokens_match(db):
+        # Replay uses the payload; retention uses the indexed column. Check the
+        # pair at startup and during full validation, never on quote delivery.
+        mismatch = db.execute(
+            "SELECT 1 FROM intents WHERE token_id IS NOT json_extract(payload,'$.token_id') LIMIT 1"
+        ).fetchone()
+        return mismatch is None
 
     def intents(self, active_only=False, event_id=None):
         clauses = []
@@ -618,6 +645,11 @@ class Store:
         return self.db.execute("SELECT 1 FROM intents LIMIT 1").fetchone() is not None
 
     @staticmethod
+    def check_integrity(db):
+        intact = db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        return intact and Store.intent_tokens_match(db)
+
+    @staticmethod
     def _read_integrity(path, stop):
         # Keep the writable connection and all native objects on their owning
         # event loop. A separate read-only WAL snapshot checks the entire database.
@@ -625,7 +657,7 @@ class Store:
             db.set_progress_handler(lambda: int(stop.is_set()), 1000)
             if stop.is_set():
                 raise sqlite3.OperationalError("Integrity check cancelled")
-            return db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+            return Store.check_integrity(db)
 
     async def integrity_check_async(self):
         # Serialize full checks, without caching results or skipping any request.

@@ -83,8 +83,18 @@ class MarketStream:
             del raw
             if not isinstance(messages, list):
                 messages = [messages]
+            # Membership can shrink within a frame, never grow. A subscription
+            # completing while we yield must wait for a subsequent frame.
+            # Plans replace sets, so only intersect when the group changes.
+            previous = allowed = owner.subscription_members(group)
             for index in range(len(messages)):
-                changed = owner.message(messages[index], owner.subscription_members(group))
+                if index:
+                    current = owner.subscription_members(group)
+                    if current is not previous:
+                        allowed = set(allowed).intersection(current)
+                        previous = current
+                    del current
+                changed = owner.message(messages[index], allowed)
                 messages[index] = None
                 if index + 1 == len(messages):
                     self.timing.processed(self.clock() - received)
@@ -95,4 +105,4 @@ class MarketStream:
                     self.next_ping, self.next_recovery, self.requests.deadline
                 ):
                     await self.maintain()
-            del messages
+            del messages, previous, allowed

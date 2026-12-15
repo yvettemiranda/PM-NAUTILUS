@@ -349,3 +349,44 @@ def test_cancellation_between_messages_does_not_apply_rest_of_frame(tmp_path, re
             runtime.close()
 
     asyncio.run(run())
+
+
+def test_old_frame_cannot_supply_rejoining_asset_after_subscription_write(tmp_path):
+    from pm_nautilus.market_subscriptions import SubscriptionUpdate
+    from test_market_efficiency import IdleSocket
+    from test_market_feed import send
+
+    async def run():
+        runtime, _, token = setup(tmp_path)
+        runtime.add_tokens([replace(token, token_id="2")])
+        service = market.MarketService(runtime)
+        group = ("1", "2")
+        ws = IdleSocket()
+        service.socket_opened(group, ws)
+        service.active_groups[group] = set(group)
+        service.stream_state(group, "AWAITING_BOOKS")
+        service._subscription_retries[group] = ws, SubscriptionUpdate(set(), {"2"}, {"1"})
+        original = service.message
+
+        def finish_subscription(msg, allowed):
+            if msg["asset_id"] == "1":
+                asyncio.get_running_loop().call_soon(service._subscription_retries.pop, group)
+            return original(msg, allowed)
+
+        service.message = finish_subscription
+        reader = asyncio.create_task(service.receive(ws, group))
+        try:
+            await send(ws, [book("1"), book("2")])
+            assert runtime.books["1"].ready
+            assert not runtime.books["2"].ready
+            assert service.streams[group]["state"] == "AWAITING_BOOKS"
+            await send(ws, book("2", "2"))
+            assert runtime.books["2"].ready
+            assert service.streams[group]["state"] == "READY"
+        finally:
+            reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
+            await service.close()
+            runtime.close()
+
+    asyncio.run(run())

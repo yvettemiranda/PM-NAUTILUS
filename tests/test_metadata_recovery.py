@@ -325,3 +325,27 @@ def test_replay_and_retention_cannot_disagree_about_order_identity(tmp_path):
         runtime.close()
     with pytest.raises(ValueError, match="合约元数据"):
         Runtime(tmp_path / "test.sqlite", clock=clock)
+
+
+@pytest.mark.parametrize("field", ["rights", "payouts", "unburned_rights"])
+def test_claim_cannot_substitute_existing_opposite_token(tmp_path, field):
+    runtime, clock, token = setup(tmp_path)
+    try:
+        runtime.book("1", [(15000, 100_000_000)], [(20000, 50_000_000)])
+        runtime.start()
+        runtime.pause()
+        runtime.add_tokens([replace(token, token_id="2", direction="NO")])
+        redemption = RedemptionService(runtime, None)
+        redemption.identify(token, {"1": 0, "2": 1_000_000})
+        assert runtime.validate()["ok"]
+        claim = runtime.business["claims"][token.condition_id]
+        claim[field] = {"2": 1_000_000 if field == "payouts" else claim["rights"]["1"]}
+        runtime.store.put("business", runtime.business)
+        assert not runtime.validate()["ok"]
+        with pytest.raises(ValueError, match="结算权利"):
+            runtime.start()
+        assert runtime.status == "PAUSED" and len(runtime.store.intents()) == 1
+    finally:
+        runtime.close()
+    with pytest.raises(ValueError, match="结算权利"):
+        Runtime(tmp_path / "test.sqlite", clock=clock)

@@ -64,3 +64,19 @@ def check_metadata(store, business, tokens, *, restore=False):
             or claim.get("protocol_version", "v1") != token.protocol_version
         ):
             raise ValueError(f"结算权利与合约元数据不一致 ({token.token_id})")
+        # A valid counter-outcome can be present in the same ledger. Merely
+        # finding both instruments does not establish ownership of the payout.
+        tid = token.token_id
+        rights = claim.get("rights")
+        payouts = claim.get("payouts")
+        pending = claim.get("state") != "CREDITED"
+        # Legacy credit summaries can omit either map. A pending claim must
+        # still be executable by settlement_fill using the owned token.
+        if pending or "rights" in claim:
+            if not isinstance(rights, dict) or set(rights) != {tid}:
+                raise ValueError(f"结算权利与所持合约不一致 ({tid})")
+        if pending or "payouts" in claim:
+            if not isinstance(payouts, dict) or tid not in payouts:
+                raise ValueError(f"结算权利缺少所持方向的兑付值 ({tid})")
+        if "unburned_rights" in claim and claim["unburned_rights"] != rights:
+            raise ValueError(f"未销毁的结算权利与所持份额不一致 ({tid})")

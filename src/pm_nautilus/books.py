@@ -68,6 +68,7 @@ class Book:
     # or restore it on a new connection.
     _feed_cursor = None
     _feed_resync = False
+    _feed_retired_epochs = ()
     bid: Side = field(default_factory=Side)
     ask: Side = field(default_factory=Side)
     ready: bool = False
@@ -113,3 +114,4 @@ class Book:
         self.ready = False
         self._feed_cursor = None
         self._feed_resync = False
+        self._feed_retired_epochs = ()

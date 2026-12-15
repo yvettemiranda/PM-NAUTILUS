@@ -146,9 +146,47 @@ class TestMarketHub(PublicMarketHub):
     def message(self, msg, allowed):
         if self.closed:
             return
-        if not self._known_quote_consumers() or not PreparedTestQuote.supports(msg):
+        if not self._known_quote_consumers():
             return super().message(msg, allowed)
-        return super().message(msg, allowed, _prepared=PreparedTestQuote(msg))
+        if PreparedTestQuote.supports(msg):
+            return super().message(msg, allowed, _prepared=PreparedTestQuote(msg))
+        if (
+            type(msg) is dict
+            and type(kind := msg.get("event_type")) is str
+            and kind in ("best_bid_ask", "last_trade_price")
+            and type(msg.get("timestamp", 0)) in (str, int)
+            and self._passive_test_frame(allowed)
+        ):
+            # These notifications have no book, capture or drain action, even
+            # with pending candidates. Retain the hub's timestamp validation
+            # before skipping the per-account intersection of up to 200 IDs.
+            int(msg.get("timestamp", 0))
+            return
+        return super().message(msg, allowed)
+
+    def _passive_test_frame(self, allowed):
+        # _known_quote_consumers already checked the service methods. Custom
+        # hooks, mixed LIVE subscriptions and unusual containers keep fanout
+        # and the original per-consumer error handling.
+        return (
+            type(self) is TestMarketHub
+            and type(allowed) is set
+            and type(self.services) is set
+            and type(self.unsupported_ticks) is dict
+            and getattr(self._deliver_message, "__func__", None) is _ORIGINAL_DELIVERY
+            and getattr(self._consumer_allowed, "__func__", None) is _ORIGINAL_ALLOWED
+            and self._idle_delivery is _ORIGINAL_IDLE
+            and type(self).consumer_subscription_ids in ORIGINAL_CONSUMER_ID_RULES
+            and all(
+                type(service) is TestMarketService
+                and type(getattr(service.runtime, "monitored", None)) is set
+                and type(getattr(service.runtime, "market_availability", None)) is dict
+                and type(getattr(service, "unsupported_ticks", None)) is dict
+                and type(getattr(service.runtime, "dirty", None)) is set
+                and type(getattr(service.runtime, "_candidate_backlog", None)) is set
+                for service in self.services
+            )
+        )
 
     def _deliver_message(self, service, msg, allowed, _prepared):
         if _prepared is not None and type(service) is TestMarketService:
@@ -425,3 +463,7 @@ class TestMarketHub(PublicMarketHub):
 
 # Only adds error isolation around the original rule.
 ORIGINAL_CONSUMER_ID_RULES.add(TestMarketHub.consumer_subscription_ids)
+
+_ORIGINAL_DELIVERY = TestMarketHub._deliver_message
+_ORIGINAL_ALLOWED = TestMarketHub._consumer_allowed
+_ORIGINAL_IDLE = TestMarketHub._idle_delivery

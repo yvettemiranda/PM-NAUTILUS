@@ -6,6 +6,10 @@
 
 十账户改造前基准 [`4de107a`](https://github.com/yvettemiranda/PM-NAUTILUS/commit/4de107a4dc1a4abaaf08b330eb00803391268e2a) 可从 `main` 历史追溯。
 
+## 2026-12-15 行情断线恢复
+
+按连接合并缺号重订，跳过已恢复的合约，拒绝低于已知序号的旧快照。行情诊断增加重订批次、重试、过旧快照和连接重试计数。TEST 省去两类纯通知的重复分发。交易参数、YES 和 NO 的资格、止盈和结算规则不变。详见[行情和结算保护](docs/MARKET_COMPATIBILITY.md#行情和结算保护)。
+
 ## 2026-12-14 TEST 市场兼容与行情恢复
 
 TEST 可识别 V1 和 V2，行情按资产验序，结算只接收经核验的官方最终结果。原账户、参数、方向和周期规则沿用。「市场」新增诊断，默认开启同盘归档，旧分段继续支持原下载入口。参阅[市场兼容与统计](docs/MARKET_COMPATIBILITY.md)和[录制与导出](docs/BACKTEST.md#test-1-持续录制)。LIVE 不接收 V2。

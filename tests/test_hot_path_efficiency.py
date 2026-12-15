@@ -256,6 +256,9 @@ def test_frame_without_due_baseline_skips_consumer_subscription_rebuilds():
                     RecoveryService(),
                     RecoveryService({"1"}, {"1": now}),
                     RecoveryService((), {"2": now - 60}),
+                    # A stale request from another group must not trigger
+                    # subscription rebuilds here on every incoming frame.
+                    RecoveryService({"3"}, {"3": now - 60}),
                     RecoveryService({"2"}, {"2": now - 60}, closed=True),
                 }
             )

@@ -373,9 +373,13 @@ class MarketCapture:
                 ]
             )
             if selected or was_invalid != bool(invalid):
-                changes.append(
-                    dict(tokenId=tid, side=side, levels=selected, invalidGrid=bool(invalid))
-                )
+                change = dict(tokenId=tid, side=side, levels=selected, invalidGrid=bool(invalid))
+                # Nex sequence order survives clock skew. A sibling in this
+                # frame can have a different timestamp floor.
+                effective = self.runtime.books[tid].timestamp // 1_000_000
+                if effective > venue:
+                    change["venueMs"] = effective
+                changes.append(change)
                 updated.add(tid)
             elif token.event_id in self.tracked_events:
                 # Filtered depth has no execution effect, but this accepted

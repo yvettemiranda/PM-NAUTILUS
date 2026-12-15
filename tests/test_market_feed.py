@@ -64,6 +64,9 @@ def test_local_resubscribe_and_mirrored_outcomes(tmp_path, monkeypatch, shared):
             assert b.ready and b.bid.external == {15_000: 20_000_000}
             await send(ws, update(level(44, 50), level(44, 0, "2")))
             assert not a.ready and b.ready and not b.bid.external
+            async with asyncio.timeout(2):
+                while not source.feed.counts["resyncRequests"]:
+                    await asyncio.sleep(0.001)
             ops = [json.loads(msg) for msg in ws.sent if '"operation"' in msg]
             assert ops == [
                 {"operation": "unsubscribe", "assets_ids": ["1"]},

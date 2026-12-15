@@ -429,7 +429,13 @@ class Replay:
                 raise ValueError("盘口增量方向必须为 BUY 或 SELL")
             side = "BID" if side == "BUY" else "ASK"
             levels = _levels(change["levels"], "盘口增量")
+            effective_venue = venue
             if self.capture_scope is not None:
+                if "venueMs" in change:
+                    effective_venue = (
+                        _integer(change["venueMs"], "盘口时间", venue // NS_PER_MS, MAX_TIME_MS)
+                        * NS_PER_MS
+                    )
                 bids, asks = (levels, ()) if side == "BID" else ((), levels)
                 self._validate_capture_levels(change, bids, asks)
                 if tid in self.capture_bid_missing and levels:
@@ -441,7 +447,7 @@ class Replay:
                 continue
             book = runtime.books[tid]
             previous = runtime.shadow_depth(book)
-            if not book.delta(side, levels, venue):
+            if not book.delta(side, levels, effective_venue):
                 self.ignored_deltas += 1
                 continue
             self._capture_book_state(tid, change)

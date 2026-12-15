@@ -1202,6 +1202,7 @@ function renderMarketDiagnostics(dashboard) {
   const f = d.streams?.feed || {};
   $("#protocol-feed").textContent = [
     `本次运行 · 序列缺口 ${formatCount(f.sequenceGaps)} · 换代 ${formatCount(f.epochChanges)} · 请求重订 ${formatCount(f.resyncRequests)} · 已恢复 ${formatCount(f.recoveredBooks)}`,
+    `重订批次 ${formatCount(f.resyncBatches)} · 重试方向次数 ${formatCount(f.resyncRetries)} · 丢弃过旧快照 ${formatCount(f.staleBooks)} · 连接重试 ${formatCount(f.reconnects)}`,
     `新市场通知 ${formatCount(f.newMarketHints)} · 结算通知 ${formatCount(f.resolvedHints)}`,
     d.settlementError && "最近一次结算核验未完成，等待重查",
   ].filter(Boolean).join("\n");

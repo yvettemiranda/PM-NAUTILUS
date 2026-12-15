@@ -185,11 +185,14 @@ class TestAccountContext:
     cold: bool = False
 
 
-class TestAccounts:
-    """No selected-account global and no LIVE state or wallet ownership."""
+_ARCHIVE_IDS = range(2, 11)
+
+
+class _AccountSet:
+    """Shared locks, ledger checks and per-account component ownership."""
 
     __test__ = False
-    count = 10
+    count: int
 
     def __init__(self, root):
         self.root = Path(root)
@@ -201,23 +204,19 @@ class TestAccounts:
         self.services = {}
         self.samplers = {}
 
-    @staticmethod
-    def account_id(value=None):
-        if value is None:
-            return 1
-        if isinstance(value, bool) or not re.fullmatch(r"(?:[1-9]|10)", str(value)):
-            raise ValueError("TEST账户须为1–10")
-        return int(value)
-
     def path(self, account_id):
-        number = self.account_id(account_id)
+        return self._ledger_path(self.account_id(account_id))
+
+    def _ledger_path(self, number):
         if number == 1:
             return self.root / "TEST" / "state.sqlite"
         return self.root / "TEST" / "accounts" / str(number) / "state.sqlite"
 
     def check_ledger_path(self, account_id):
+        return self._checked_path(self.path(account_id))
+
+    def _checked_path(self, path):
         """Reject ledger aliases and orphan sidecars without opening SQLite."""
-        path = self.path(account_id)
         relative = path.relative_to(self.root)
         parent = self.root
         for part in relative.parts[:-1]:
@@ -268,6 +267,68 @@ class TestAccounts:
         except (OSError, ValueError, sqlite3.Error):
             # Broken, unknown or ambiguous data always uses the normal recovery path.
             return False
+
+    def attach_runtime(self, account_id, runtime):
+        number = self.account_id(account_id)
+        context = self.contexts[number]
+        context.runtime = runtime
+        context.service = None
+        context.sampler = None
+        context.error = None
+        context.cold = False
+        self.runtimes[number] = runtime
+        self.services.pop(number, None)
+        self.samplers.pop(number, None)
+        return context
+
+    @staticmethod
+    def key(account_id):
+        return "TEST" if account_id == 1 else f"TEST:{account_id}"
+
+    @asynccontextmanager
+    async def quiesce(self):
+        """Shutdown waits for in-flight per-account readers and lifecycle changes."""
+        acquired = []
+        try:
+            for context in self.contexts.values():
+                await context.lock.acquire()
+                acquired.append(context.lock)
+            yield
+        finally:
+            for lock in reversed(acquired):
+                lock.release()
+
+
+class TestAccounts(_AccountSet):
+    """Legacy ten-account layout for migration, recovery and compatibility tests."""
+
+    additional_ids = _ARCHIVE_IDS
+    count = 1 + len(additional_ids)
+
+    def runtime_path(self, number, selected, cold_view):
+        context = self.contexts[number]
+        if selected is not None:
+            self.check_ledger_path(number)
+            context.cold = number != selected and self.cold_eligible(number)
+            if context.cold:
+                return None
+        if number == 1:
+            return context.path
+        primary = self.contexts[1]
+        source = None
+        if primary.cold:
+            source = cold_view(primary).store
+        elif primary.runtime is not None and not primary.error:
+            source = primary.runtime.store
+        return self.prepare(number, source)
+
+    @staticmethod
+    def account_id(value=None):
+        if value is None:
+            return 1
+        if isinstance(value, bool) or not re.fullmatch(r"(?:[1-9]|10)", str(value)):
+            raise ValueError("TEST账户须为1–10")
+        return int(value)
 
     def selected_account(self, configured):
         return self.account_id(configured) if configured else None
@@ -321,41 +382,16 @@ class TestAccounts:
             equity_exists and store.db.execute("SELECT 1 FROM equity_samples LIMIT 1").fetchone()
         )
 
-    def attach_runtime(self, account_id, runtime):
-        number = self.account_id(account_id)
-        context = self.contexts[number]
-        context.runtime = runtime
-        context.service = None
-        context.sampler = None
-        context.error = None
-        context.cold = False
-        self.runtimes[number] = runtime
-        self.services.pop(number, None)
-        self.samplers.pop(number, None)
-        return context
 
-    @staticmethod
-    def key(account_id):
-        return "TEST" if account_id == 1 else f"TEST:{account_id}"
-
-    @asynccontextmanager
-    async def quiesce(self):
-        """Shutdown waits for in-flight per-account readers and lifecycle changes."""
-        acquired = []
-        try:
-            for context in self.contexts.values():
-                await context.lock.acquire()
-                acquired.append(context.lock)
-            yield
-        finally:
-            for lock in reversed(acquired):
-                lock.release()
-
-
-class PrimaryTestAccount(TestAccounts):
+class PrimaryTestAccount(_AccountSet):
     """Own TEST 1. The legacy paths remain in place for backup and rollback."""
 
     count = 1
+    additional_ids = ()
+
+    def runtime_path(self, number, selected, cold_view):
+        self.check_ledger_path(number)
+        return self.path(number)
 
     @staticmethod
     def account_id(value=None):
@@ -368,10 +404,9 @@ class PrimaryTestAccount(TestAccounts):
 
     def require_safe_archives(self):
         """Run under the app data-directory lock before opening any live store."""
-        legacy = TestAccounts(self.root)
-        for number in range(2, legacy.count + 1):
+        for number in _ARCHIVE_IDS:
             try:
-                path = legacy.check_ledger_path(number)
+                path = self._checked_path(self._ledger_path(number))
                 if path is None:
                     continue
                 wal = path.with_name(path.name + "-wal")

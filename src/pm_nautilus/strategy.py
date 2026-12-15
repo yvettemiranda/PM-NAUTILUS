@@ -1174,6 +1174,8 @@ class Runtime:
         return count
 
     def _check_start_readiness(self):
+        if (guard := getattr(self, "application_start_guard", None)) is not None:
+            guard()
         guard = getattr(self, "storage_guard", None)
         if guard is not None:
             guard.require_safe()

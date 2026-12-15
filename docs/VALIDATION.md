@@ -4,6 +4,24 @@
 
 TEST 1 的服务器版本、验收时点和录制状态见 [HANDOFF](../HANDOFF.md)。
 
+## 跨版本离线对照
+
+基准为 `0967aa719126d6343269cd6e1d1b68d043e7f3f8`。在仓库根目录、已安装锁定开发依赖的环境中执行。各版本分别从空白临时 TEST 库开始，独立进程使用相同的时钟、参数、资金和合成行情。比较文件含订单、成交事件及顺序、费用、现金、持仓、已消费深度、卖出目标和结算记录。随机生成的身份编号统一映射，忽略字典键顺序和未观察过的空缓存。
+
+```sh
+set -eu
+work=$(mktemp -d)
+git archive 0967aa719126d6343269cd6e1d1b68d043e7f3f8 src config | tar -xf - -C "$work"
+export PYTHONHASHSEED=41 PYTHONDONTWRITEBYTECODE=1
+PYTHONPATH="$work/src:$PWD/tests" .venv/bin/python tests/compare_runtime_versions.py > "$work/old.json"
+PYTHONPATH="$PWD/src:$PWD/tests" .venv/bin/python tests/compare_runtime_versions.py > "$work/new.json"
+cmp "$work/old.json" "$work/new.json"
+```
+
+12 组场景交叉覆盖 V1 和 V2、费用开关和三种兑付比例，每组检查七次，包含有限资金下的方向选择、止盈、止损和结算期间重启。另外两组各给 10 个独立模拟账户分发 642 个方向的快照与 600 条更新，分别运行 1 个和 10 个账户。2026 年 12 月 15 日对照的 104 份状态一致。按每组期末记录计，共 69 笔买入、12 笔目标卖出、12 笔止损和 12 笔结算。
+
+故障场景另见[资料提交及恢复](../tests/test_metadata_recovery.py)、[订阅与重试](../tests/test_market_subscriptions.py)、[持仓盘口计时](../tests/test_market_timing.py)、[账户切换](../tests/test_app_lifecycle.py)和[订单计划](../tests/test_order_planning.py)。这些用例检验异常路径的预期变化。合成行情不能重建历史上未订阅的市场，也不能证明真实成交率或收益。
+
 ## 2026-12-01 发布验证
 
 发布提交为 `cad7ed8c474adcc7e6631b654b72e0ba852d642f`。macOS 全量 Python 测试 1,633 项通过，28 项 Linux 部署脚本测试跳过，出现两条依赖弃用提示。最终行情专项复验 323 项通过。Node 115 项通过，Ruff 静态检查、192 个文件的格式检查及 `app.js` 语法检查通过。

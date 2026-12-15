@@ -1,17 +1,25 @@
-# 公开的交易规则快照
+# 公开策略参数
 
-`strategy-profile.json` 是用户同意公开保存的 15 项交易设置。2026-09-24 从旧服务器当前 **TEST** 账本只读提取，并由项目 `Preferences` 模型校验；同日又从服务器只读确认 TEST 与空白 LIVE 的设置完全相同，公开文件与服务器 TEST 设置的规范 JSON SHA-256 也相同。这个文件不含模拟成交、真实交易记录、资金、钱包地址、私钥、API 凭据或服务器密码。
+[`strategy-profile.json`](strategy-profile.json) 保存 15 项策略设置，不含账户、成交、资金或凭证。程序不会自动导入该文件，网页修改也不会同步到仓库。TEST 1 与 LIVE 各自保存参数。
 
-2026-10-12 的执行、恢复与性能修复没有修改此公开规则文件，也没有改动服务器现有两模式的策略参数；验收证据见 [HANDOFF](../HANDOFF.md)。后续网页修改仍须按下面的导出流程单独同步。
+导出工具会输出全部 19 项设置。导入兼容 15 项基础字段，未提供的四个[可选开关](../docs/STRATEGY_PREFERENCES.md)默认为 `false`。
 
-当前入口为 `main`，固定基准见 [版本维护](../docs/VERSIONS.md)。该 JSON 是历史公开参数快照，不是十账户的同步参数或当前服务器的自动镜像。
+## 首次导入
 
-新服务器的空白 TEST 与 LIVE 账本**不会自动读取**此文件。首次安装、首次启动前按 [新手指南](../docs/START_FRESH_LIVE.md)确认它仍是想用的规则，再用 `scripts/apply_preferences.py` 导入两个全新账本，并启动后分别读回核对。导入工具只接受空白账本。TEST 1 和 LIVE 分别持有自己的参数。升级或迁移时保留全部既有账本，包括旧 TEST 2–10 归档。已有真实交易时须迁移完整 LIVE 账本。
+仅在首次安装、确认采用这份参数时，按[部署手册](../docs/DEPLOY.md)初始化 TEST 1 和 LIVE 两个空白账本。应用保持停机，在项目根目录运行以下命令，并将路径替换为实际数据目录。
 
-如果以后在服务器网页改了规则，这个 GitHub 文件不会自动更新。要更新给未来新服务器使用的版本，应在有本项目锁定依赖、并能读取相应账本的可信环境只读导出；下例适用于已经安装 `uv` 依赖的环境：
+```sh
+uv run --frozen python scripts/apply_preferences.py --data-dir runtime/server --profile config/strategy-profile.json
+```
+
+启动后分别核对两种模式的参数。升级或迁移已有账户时应恢复完整账本，保留历史订单、持仓和结算权利。参数文件无法恢复这些数据。
+
+## 只读导出
+
+下例读取 TEST 1 并将 JSON 打印到标准输出。导出 LIVE 时，数据库路径和 `--mode` 须同时切换到 LIVE。
 
 ```sh
 uv run --frozen python scripts/export_preferences.py --db runtime/server/TEST/state.sqlite --mode TEST
 ```
 
-当前导出包含 `Preferences` 的 19 项设置。历史 15 项文件仍可导入，缺少的四个开关取默认值 `false`。核对输出后再替换本文件旁的 JSON、运行测试并提交推送 GitHub。追溯旧 TEST 2–10 时，请指定对应的归档账本副本。导出 LIVE 时，先确认所选模式正是要留给未来的规则。见 [可选策略与账本分析](../docs/STRATEGY_PREFERENCES.md)。
+核对导出结果后再决定是否更新公开快照。不要把账本、钱包文件或环境配置提交到仓库。

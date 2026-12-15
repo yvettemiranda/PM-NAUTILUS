@@ -1200,9 +1200,13 @@ function renderMarketDiagnostics(dashboard) {
     return `${v.toUpperCase()}  初筛通过 ${formatCount(g.eligibleTokens)} 个方向 · 持仓 ${formatCount(g.positions)} 笔 · 成本 ${formatMoney(g.cost)} · 已估价部分浮盈亏 ${formatMoney(g.knownUnrealizedPnl, true)} · 待估价 ${formatCount(g.unpriced)} 笔`;
   }).join("\n");
   const f = d.streams?.feed || {};
+  const timing = d.streams?.timing;
+  const gaps = d.heldBookGaps;
   $("#protocol-feed").textContent = [
     `本次运行 · 序列缺口 ${formatCount(f.sequenceGaps)} · 换代 ${formatCount(f.epochChanges)} · 请求重订 ${formatCount(f.resyncRequests)} · 已恢复 ${formatCount(f.recoveredBooks)}`,
-    `重订批次 ${formatCount(f.resyncBatches)} · 重试方向次数 ${formatCount(f.resyncRetries)} · 丢弃过旧快照 ${formatCount(f.staleBooks)} · 连接重试 ${formatCount(f.reconnects)}`,
+    `重订批次 ${formatCount(f.resyncBatches)} · 重试方向次数 ${formatCount(f.resyncRetries)} · 丢弃过旧快照 ${formatCount(f.staleBooks)} · 连接重试 ${formatCount(f.reconnects)} · 订阅变更发送失败 ${formatCount(f.subscriptionSendFailures)}`,
+    timing && `行情处理最长 ${formatCount(timing.maxFrameMs)} 毫秒 · 耗时至少 100 毫秒 ${formatCount(timing.framesAtLeast100ms)} / ${formatCount(timing.frames)} 帧 · 心跳发送最大延迟 ${formatCount(timing.maxPingDelayMs)} 毫秒`,
+    gaps && `持仓盘口中断后恢复 ${formatCount(gaps.restored)} 次 · 最长 ${formatCount(gaps.maxRestoredMs)} 毫秒 · 等待恢复 ${formatCount(gaps.waiting)} 个${gaps.waiting ? "（最长已等 " + formatCount(gaps.oldestWaitingMs) + " 毫秒）" : ""}`,
     `新市场通知 ${formatCount(f.newMarketHints)} · 结算通知 ${formatCount(f.resolvedHints)}`,
     d.settlementError && "最近一次结算核验未完成，等待重查",
   ].filter(Boolean).join("\n");

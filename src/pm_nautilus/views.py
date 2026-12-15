@@ -357,6 +357,9 @@ def dashboard(
         "eventCount": scan.get("eventCountScanned", 0),
         "streams": service.stream_diagnostics() if service else None,
     }
+    gaps = getattr(r, "held_book_gaps", None)
+    if gaps is not None:
+        diagnostics["heldBookGaps"] = gaps.snapshot()
     observer = getattr(r, "depth_observer", None)
     if observer is not None:
         diagnostics["depthObservation"] = observer.snapshot(generation)

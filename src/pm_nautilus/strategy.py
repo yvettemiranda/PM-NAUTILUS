@@ -15,17 +15,17 @@ from nautilus_trader.trading.strategy import Strategy
 
 from .config import SCALE, Preferences, micros
 from .execution import TestExecution
+from .market_timing import HeldBookGaps
 from .metadata_recovery import business_token_ids, check_metadata
-from .order_terms import normalize_sell, OrderTermsError, sell_minimum
+from .order_terms import normalize_sell, OrderTermsError
+from .order_planning import entry_order, exit_order
 from .native import Native, instrument_id, make_instrument, quantity, price
 from .rules import (
     StopLoss,
-    Target,
     arbitrate,
     meets_marketable_buy_minimum,
     preview,
     static_reason,
-    sell_batches,
     cost,
     target_price,
 )
@@ -144,6 +144,7 @@ class Runtime:
         # Missing books never erase a cycle, intent, native event or redemption right.
         self.market_availability = {}
         self.market_recovering = set()
+        self.held_book_gaps = HeldBookGaps()
         self.store = Store(path, mode)
         self.mode = mode
         try:
@@ -558,6 +559,8 @@ class Runtime:
         if not b.snapshot(bids, asks, self.now if timestamp is None else timestamp):
             return
         self.checkpoint_shadow(token_id, shadow)
+        if self.held_book_gaps.pending:
+            self.held_book_gaps.ready(token_id)
         self.native.feed(self.tokens[token_id], b, previous)
         self.dirty.add(self.cycle_id(self.tokens[token_id]))
         capture = getattr(self, "capture_observer", None)
@@ -590,6 +593,8 @@ class Runtime:
             token_ids = tuple(token_ids)
         for tid in token_ids:
             if tid in self.books:
+                if tid in self._cycle_by_token and self.books[tid].ready:
+                    self.held_book_gaps.lost(tid)
                 self.books[tid].disconnect()
                 self.dirty.add(self.cycle_id(self.tokens[tid]))
         if capture is not None:
@@ -735,6 +740,7 @@ class Runtime:
             self._remember_cycle_scope(t, key)
         elif self._cycle_by_token.get(t.token_id) == key:
             del self._cycle_by_token[t.token_id]
+            self.held_book_gaps.release(t.token_id)
         if intent.get("terminal") and not was_terminal:
             self.note_terminal(key, t)
 
@@ -853,92 +859,29 @@ class Runtime:
     def active_intents(self, eid):
         return self.store.intents(active_only=True, event_id=eid)
 
-    def evaluate(self, eid, dispatch=True):
-        self._time_sensitive_events.discard(eid)
-        self.evaluations[eid] = "NO_WINNER", None
-        cycle = self.business["cycles"].get(eid)
-        ids = self.events.get(eid, set())
-        active = self.active_intents(eid)
-        winner = None
-        status = "NO_WINNER"
-        if cycle:
-            t = self.tokens[cycle["token_id"]]
-            b = self.books[t.token_id]
-            if t.condition_id in self.business["settled"] or not self.market_can_trade(t.token_id):
-                self.evaluations[eid] = "NO_WINNER", None
-                return
-            stop = StopLoss(**cycle["stop"])
-            available_bids = (
-                b.bid.available() if self.mode == "TEST" else list(b.bid.external.items())
-            )
-            bid = max((p for p, q in available_bids if q), default=None)
-            stop.observe(bid, b.bid.version, self.now, b.ready)
-            stop_changed = cycle["stop"] != asdict(stop)
-            if dispatch:
-                cycle["stop"] = asdict(stop)
-            if dispatch and stop.state == "EXITING":
-                if eid not in self.business["banned"]:
-                    self.business["banned"].append(eid)
-                self.cancel_buys(eid)
-                self.business["targets"] = {
-                    k: v for k, v in self.business["targets"].items() if v["event_id"] != eid
-                }
-            if dispatch and (stop_changed or stop.state == "EXITING"):
-                self.store.save_business_event(self.business, eid)
-            if b.ready and not any(i["side"] == "SELL" for i in active.values()):
-                if (
-                    stop.state == "EXITING"
-                    and bid
-                    and cycle["quantity"] >= sell_minimum(t.min_size)
-                ):
-                    if dispatch:
-                        self.submit(
-                            t,
-                            "SELL",
-                            cycle["quantity"],
-                            min(p for p, q in available_bids if q),
-                            kind="STOP",
-                        )
-                    return
-                targets = [
-                    Target(v["id"], v["price"], v["qty"], v["created"])
-                    for v in self.business["targets"].values()
-                    if v["event_id"] == eid
-                ]
-                batches = sell_batches(
-                    available_bids, targets, t.min_size, t.fees, tick=t.tick, first_only=True
-                )
-                if batches:
-                    batch = batches[0]
-                    if dispatch:
-                        self.submit(
-                            t,
-                            "SELL",
-                            batch.quantity,
-                            batch.limit,
-                            targets=[x.id for x in batch.targets],
-                        )
-                    return
-            if cycle["sold"] or stop.state in ("ARMED", "EXITING", "STOPPED"):
-                self.evaluations[eid] = "NO_WINNER", None
-                return
-            ids = {t.token_id} if t.token_id in self.events.get(eid, set()) else set()
-        elif any(
-            not self.books[tid].ready or tid in self.market_recovering
-            for tid in ids
-            if not self.market_is_unavailable(tid)
-        ):
-            self.evaluations[eid] = "INCOMPLETE", None
-            return
-        if eid in self.business["banned"] or active:
-            self.evaluations[eid] = "NO_WINNER", None
-            return
-        budget = cycle["budget"] if cycle else self.preferences.budget
-        remaining = budget - (cycle["spent"] if cycle else 0)
-        cash = self.cash() - self.held_cash()
-        if not cycle and cash < budget:
-            self.evaluations[eid] = "NO_WINNER", None
-            return
+    def _observe_exit(self, eid, cycle, b, dispatch):
+        """Only the dispatch pass may persist a stop or cancel existing buys."""
+        stop = StopLoss(**cycle["stop"])
+        available_bids = b.bid.available() if self.mode == "TEST" else list(b.bid.external.items())
+        bid = max((p for p, q in available_bids if q), default=None)
+        stop.observe(bid, b.bid.version, self.now, b.ready)
+        if not dispatch:
+            return stop, available_bids
+        observed = asdict(stop)
+        stop_changed = cycle["stop"] != observed
+        cycle["stop"] = observed
+        if stop.state == "EXITING":
+            if eid not in self.business["banned"]:
+                self.business["banned"].append(eid)
+            self.cancel_buys(eid)
+            self.business["targets"] = {
+                k: v for k, v in self.business["targets"].items() if v["event_id"] != eid
+            }
+        if stop_changed or stop.state == "EXITING":
+            self.store.save_business_event(self.business, eid)
+        return stop, available_bids
+
+    def _buy_candidate(self, eid, ids, cash, budget):
         opportunities = []
         config_key = self.preferences.model_dump_json()
         for tid in ids:
@@ -959,7 +902,7 @@ class Runtime:
                 b.revision,
                 tuple(sorted(b.bid.consumed.items())),
                 tuple(sorted(b.ask.consumed.items())),
-                min(cash, remaining),
+                cash,
                 budget,
             )
             cached = self._preview_cache.get(tid)
@@ -981,21 +924,20 @@ class Runtime:
                     self.preferences,
                     bid,
                     ask,
-                    min(cash, remaining),
+                    cash,
                     budget,
                     quote_counts=getattr(self, "quote_counts", None),
                 )
                 self._preview_cache[tid] = cache_key, p
             # The single BUY decision point for TEST and LIVE: never plan an
             # order the CLOB would reject for being under its $1 minimum.
-            if p and meets_marketable_buy_minimum(p, min(cash, remaining)):
+            if p and meets_marketable_buy_minimum(p, cash):
                 opportunities.append(p)
         scope = self.cycle_id if eid.startswith(("market:", "condition:")) else None
         winner = arbitrate(opportunities, self.preferences, self.now, cycle_id=scope)
         if winner and not self.cycle_buy_allowed(winner.token, eid):
             return
         if winner:
-            status = "READY"
             # Only the lifecycle part of the rank changes without new quotes.
             # Keep the periodic re-ranking where tied primary criteria permit
             # different market durations to exchange priority over time.
@@ -1003,24 +945,75 @@ class Runtime:
             tied = [p for p in opportunities if p.rank(self.preferences, self.now)[:5] == primary]
             if len({(p.token.opened_ns, p.token.ends_ns) for p in tied}) > 1:
                 self._time_sensitive_events.add(eid)
-        self.evaluations[eid] = status, winner
+
+        return winner
+
+    def _dispatch_plan(self, plan):
+        # Never await or retain a plan here: later candidates must see every
+        # reservation and fill made by the earlier candidates in this pass.
+        return self.submit(
+            plan.token,
+            plan.side,
+            plan.quantity,
+            plan.limit,
+            cash=plan.cash,
+            kind=plan.kind,
+            targets=list(plan.targets),
+            execution_limit=plan.execution_limit,
+        )
+
+    def evaluate(self, eid, dispatch=True):
+        self._time_sensitive_events.discard(eid)
+        self.evaluations[eid] = "NO_WINNER", None
+        cycle = self.business["cycles"].get(eid)
+        ids = self.events.get(eid, set())
+        active = self.active_intents(eid)
+        if cycle:
+            t = self.tokens[cycle["token_id"]]
+            b = self.books[t.token_id]
+            if t.condition_id in self.business["settled"] or not self.market_can_trade(t.token_id):
+                return
+            stop, bids = self._observe_exit(eid, cycle, b, dispatch)
+            if b.ready and not any(i["side"] == "SELL" for i in active.values()):
+                plan = exit_order(
+                    t,
+                    bids,
+                    stopping=stop.state == "EXITING",
+                    quantity=cycle["quantity"],
+                    targets=(v for v in self.business["targets"].values() if v["event_id"] == eid),
+                )
+                if plan is not None:
+                    if dispatch:
+                        self._dispatch_plan(plan)
+                    return
+            if cycle["sold"] or stop.state in ("ARMED", "EXITING", "STOPPED"):
+                return
+            ids = {t.token_id} if t.token_id in self.events.get(eid, set()) else set()
+        elif any(
+            not self.books[tid].ready or tid in self.market_recovering
+            for tid in ids
+            if not self.market_is_unavailable(tid)
+        ):
+            self.evaluations[eid] = "INCOMPLETE", None
+            return
+        if eid in self.business["banned"] or active:
+            return
+        budget = cycle["budget"] if cycle else self.preferences.budget
+        cash = self.cash() - self.held_cash()
+        if not cycle and cash < budget:
+            return
+        available = min(cash, budget - (cycle["spent"] if cycle else 0))
+        winner = self._buy_candidate(eid, ids, available, budget)
+        if not winner:
+            return
+        self.evaluations[eid] = "READY", winner
         if (
             dispatch
-            and winner
             and self.status == "RUNNING"
             and self.storage_can_open
             and self.market_can_trade(winner.token.token_id)
         ):
-            # Evaluation is synchronous with persistence and dispatch; no await may
-            # be inserted here without repeating the complete decision.
-            self.submit(
-                winner.token,
-                "BUY",
-                sum(f.gross for f in winner.fills),
-                self.preferences.max_price,
-                cash=min(cash, remaining),
-                execution_limit=max(f.price for f in winner.fills),
-            )
+            self._dispatch_plan(entry_order(winner, self.preferences.max_price, available))
 
     def drain(self):
         if self.faulted:

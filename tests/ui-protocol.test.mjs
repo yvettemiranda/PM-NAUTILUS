@@ -28,3 +28,18 @@ test('market diagnostics distinguish discovery, quotes, holdings, delayed depth 
   context.renderMarketDiagnostics({...dashboard, executionMode: 'LIVE'});
   assert.equal(element('#market-diagnostics').hidden, true);
 });
+
+test('market diagnostics keep socket timing separate from per-account book loss', () => {
+  const {context, element} = pageHarness();
+  const diagnostics = {
+    byProtocol: {}, streams: {timing: {
+      frames: 120, framesAtLeast100ms: 2, maxFrameMs: 153, maxPingDelayMs: 18,
+    }},
+    heldBookGaps: {waiting: 2, oldestWaitingMs: 740, restored: 3, maxRestoredMs: 230}
+  };
+  context.renderMarketDiagnostics({executionMode: 'TEST', marketScan: {diagnostics}});
+  const text = element('#protocol-feed').textContent;
+  assert.match(text, /至少 100 毫秒 2 \/ 120 帧/);
+  assert.match(text, /心跳发送最大延迟 18 毫秒/);
+  assert.match(text, /中断后恢复 3 次.*230 毫秒.*等待恢复 2 个.*740 毫秒/);
+});

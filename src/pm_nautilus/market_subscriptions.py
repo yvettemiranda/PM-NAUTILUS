@@ -126,6 +126,9 @@ class SubscriptionUpdate:
 
     remove: set[str]
     add: set[str]
+    # During a membership change only continuous subscriptions may publish.
+    # A refresh of an existing asset must not interrupt other consumers.
+    receiving: set[str] | None = None
 
     async def send(self, ws, timeout, *, still_current=None):
         async with asyncio.timeout(timeout):
@@ -209,23 +212,28 @@ async def sync_groups(owner, desired, consumers, timeout, *, protected=None):
         owner.active_groups[group] = active
         if protected is None and (removed or added):
             owner.runtime.disconnect(removed | added)
+        elif added:
+            # Cancellation can skip the previous plan's release_unmonitored.
+            # Never copy such an old source baseline to a rejoining account.
+            stale = {tid for tid in added if getattr(owner.runtime.books.get(tid), "ready", False)}
+            if stale:
+                owner.runtime.disconnect(stale)
         if added:
             owner.stream_state(group, "AWAITING_BOOKS", owner.streams.get(group, {}).get("error"))
         ws = owner.sockets.get(group)
         retry = owner._subscription_retries.pop(group, None)
         if ws is None:
             continue  # Initial subscription includes all current members.
-        added.update(requests.ids & active)
         if retry and retry[0] is ws:
             previous = retry[1]
             removed.update(previous.remove - active)
-            added.update(
-                tid
-                for tid in previous.add & active
-                if not getattr(owner.runtime.books.get(tid), "ready", False)
-            )
+            if previous.receiving is not None:
+                # A delayed snapshot cannot acknowledge an unfinished write.
+                added.update(active - previous.receiving)
+        receiving = active - added if added else None
+        added.update(requests.ids & active)
         if removed or added:
-            update = SubscriptionUpdate(removed, added)
+            update = SubscriptionUpdate(removed, added, receiving)
             owner._subscription_retries[group] = (ws, update)
             sends.append((group, ws, update))
     if sends:

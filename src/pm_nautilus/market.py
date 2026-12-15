@@ -960,6 +960,8 @@ class MarketService:
         # (which makes the shared hub recompute every consumer's stream
         # errors) cannot change anything.
         if entry is not None and entry.get("state") == "AWAITING_BOOKS":
+            if group in self._subscription_retries:
+                return  # A pending addition is not yet a readable member.
             if all(self.runtime.books[tid].ready for tid in self.subscription_members(group)):
                 self.stream_state(group, "READY")
 
@@ -1124,11 +1126,11 @@ class MarketService:
         return tuple(sorted(self.active_groups.get(group, group)))
 
     def subscription_members(self, group):
-        """The same IDs as subscription_ids, unsorted, for membership checks only.
-
-        Callers must not mutate or retain it; anything sent to the venue keeps
-        the sorted subscription_ids order.
-        """
+        """IDs eligible for incoming frames, excluding unfinished additions."""
+        if self._subscription_retries:
+            retry = self._subscription_retries.get(group)
+            if retry and retry[0] is self.sockets.get(group) and retry[1].receiving is not None:
+                return retry[1].receiving
         return self.active_groups.get(group, group)
 
     def socket_opened(self, group, ws):
@@ -1703,6 +1705,8 @@ class PublicMarketHub(MarketService):
         return tuple(sorted(self.active_groups.get(group, ())))
 
     def subscription_members(self, group):
+        if self._subscription_retries and group in self.active_groups:
+            return super().subscription_members(group)
         return self.active_groups.get(group, ())
 
     def baseline_recovery_services(self):

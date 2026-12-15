@@ -14,6 +14,7 @@ from pm_nautilus.test_market import TestMarketService, create_market_service
 from pm_nautilus.test_runtime import create_runtime
 from test_market_availability import Socket, absent_book, idle_socket, raw_market
 from test_market_efficiency import IdleSocket, public_book, settle_tasks
+from test_market_feed import send
 from test_runtime import setup
 from test_test_market_efficiency import complete_hub
 
@@ -258,6 +259,90 @@ def test_cancel_after_removal_retries_only_unfinished_addition(tmp_path, monkeyp
                 {"operation": "subscribe", "assets_ids": ["2"]},
             ]
             assert all(r.books["1"].ready for r in runtimes)
+
+    asyncio.run(run())
+
+
+@pytest.mark.usefixtures("paused_full_feed")
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("blocked_op", ["unsubscribe", "subscribe"])
+def test_delayed_book_during_cancelled_rotation_never_acknowledges_a_write(
+    tmp_path, monkeypatch, shared, blocked_op
+):
+    async def run():
+        ws = IdleSocket()
+        monkeypatch.setattr("pm_nautilus.market.connect", lambda *a, **kw: ws)
+        clock, peer = fixture_data(tmp_path)
+        runtime = create_runtime(tmp_path / "state.sqlite", clock=clock)
+        returning = replace(peer, token_id="2", event_id="e2", market_id="m2", condition_id="c2")
+        removed = replace(peer, token_id="3", event_id="e3", market_id="m3", condition_id="c3")
+        hub = MarketHub() if shared else None
+        service = create_market_service(runtime, hub=hub)
+        owner = hub or service
+        syncing = None
+        try:
+            runtime.add_tokens([peer, returning, removed])
+            await service.sync_subscriptions()
+            await send(ws, [public_book(t) for t in (peer, returning, removed)])
+            group = next(iter(owner.tasks))
+            runtime.disconnect({"2"})
+            runtime.market_availability["2"] = {"status": "UNAVAILABLE"}
+            await service.sync_subscriptions()
+            del runtime.market_availability["2"]
+            if not shared:
+                # Standalone slots are reused specifically for reopened assets.
+                service._availability_fresh_pending.add("2")
+            runtime.disconnect({"3"})
+            runtime.market_availability["3"] = {"status": "UNAVAILABLE"}
+            blocked, calls = asyncio.Event(), []
+            original = ws.send
+
+            async def stall(raw):
+                if raw.startswith("{"):
+                    update = json.loads(raw)
+                    calls.append((update["operation"], update["assets_ids"]))
+                    if not blocked.is_set() and update["operation"] == blocked_op:
+                        blocked.set()
+                        await asyncio.Event().wait()
+                await original(raw)
+
+            ws.send = stall
+            syncing = asyncio.create_task(service.sync_subscriptions())
+            await asyncio.wait_for(blocked.wait(), 1)
+            await send(ws, [public_book(returning, 1001), public_book(peer, 1002)])
+            assert runtime.books["1"].timestamp == 1002_000_000
+            assert not runtime.books["2"].ready
+            assert not owner.runtime.books["2"].ready
+            assert owner.streams[group]["state"] == "AWAITING_BOOKS"
+            syncing.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await syncing
+            await send(ws, public_book(returning, 1003))
+            assert not runtime.books["2"].ready
+            await service.sync_subscriptions()
+            await service.sync_subscriptions()
+            assert calls == [
+                ("unsubscribe", ["3"]),
+                (blocked_op, ["3"] if blocked_op == "unsubscribe" else ["2"]),
+                ("subscribe", ["2"]),
+            ]
+            assert not owner._subscription_retries
+            assert not runtime.books["2"].ready
+            # A legitimate snapshot racing send completion can also be lost.
+            # The next periodic recovery still requests only this missing book.
+            await owner._request_snapshots(ws, group, SnapshotRequests(), periodic=True)
+            assert calls[-2:] == [("unsubscribe", ["2"]), ("subscribe", ["2"])]
+            await send(ws, public_book(returning, 1004))
+            assert runtime.books["2"].ready and runtime.books["1"].ready
+            assert owner.streams[group]["state"] == "READY"
+        finally:
+            if syncing is not None:
+                syncing.cancel()
+                await asyncio.gather(syncing, return_exceptions=True)
+            await service.close()
+            if hub:
+                await hub.close()
+            runtime.close()
 
     asyncio.run(run())
 

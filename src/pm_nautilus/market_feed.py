@@ -8,10 +8,13 @@ snapshots are per asset. Only the socket owner filters frames, before fanout.
 from collections import Counter
 from time import monotonic
 
+from .market_timing import StreamTiming
+
 
 class MarketFeed:
     def __init__(self):
         self.counts = Counter()
+        self.timing = StreamTiming()
         self.pending_since = None
         self.next_hint_scan = 0
         self.next_resolution = 0
@@ -20,6 +23,8 @@ class MarketFeed:
         result = {"groups": groups, "groupCount": len(groups)}
         if self.counts:
             result["feed"] = dict(self.counts)
+        if self.timing.frames or self.timing.max_ping_delay:
+            result["timing"] = self.timing.snapshot()
         return result
 
     def hint(self, kind):

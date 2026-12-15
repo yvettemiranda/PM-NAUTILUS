@@ -304,6 +304,7 @@ class TestMarketHub(PublicMarketHub):
                 "_availability_subscribe_pending",
                 "_availability_fresh_requested_at",
                 "_availability_timestamp_floor",
+                "_subscription_retries",
             )
         )
 

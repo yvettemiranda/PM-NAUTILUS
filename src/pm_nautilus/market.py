@@ -33,7 +33,8 @@ from .market_availability import (
     verify_assets,
 )
 from .market_feed import MarketFeed
-from .market_recovery import SnapshotRequests
+from .market_stream import MarketStream
+from .market_subscriptions import BaselineRequests, SubscriptionUpdate, send_initial, sync_groups
 from .store import observed_book_reader
 from .service_freshness import STALE_SECONDS
 
@@ -357,6 +358,7 @@ class MarketService:
         self.on_resolution = None
         self.resolution_task = None
         self.subscription_lock = asyncio.Lock()
+        self._subscription_retries = {}
         self.unsupported_ticks = runtime.store.get("unsupported_ticks", {})
         if hub is not None:
             hub.services.add(self)
@@ -964,79 +966,10 @@ class MarketService:
     async def _sync_subscriptions(self):
         if self.closed:
             return
-        # Stable socket slots allow one unavailable market to unsubscribe without
-        # invalidating healthy sibling streams or removing held identities.
         monitored = self.desired_subscription_ids()
-        for group in list(self.tasks):
-            active = self.active_groups.setdefault(group, set(group))
-            removed = active - monitored
-            active.intersection_update(monitored)
-            # Preserve legacy filter compaction and tuple diagnostics. A proven
-            # unavailable held token is the special case requiring in-place
-            # removal so its healthy peers retain uninterrupted books.
-            unavailable = getattr(self.runtime, "market_availability", {})
-            if removed and not (removed & (unavailable.keys() | self.unsupported_ticks.keys())):
-                task = self.tasks.pop(group)
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-                self.active_groups.pop(group, None)
-                self.streams.pop(group, None)
-                continue
-            if removed:
-                self.runtime.disconnect(removed)
-                ws = self.sockets.get(group)
-                if ws is not None:
-                    try:
-                        await ws.send(
-                            json.dumps({"operation": "unsubscribe", "assets_ids": sorted(removed)})
-                        )
-                    except Exception:
-                        pass  # Socket heartbeat owns transport recovery.
-            if not active:
-                task = self.tasks.pop(group)
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-                self.active_groups.pop(group, None)
-                self.streams.pop(group, None)
-            else:
-                self.refresh_stream_readiness(group)
-        # Reopened outcomes rejoin existing slots in place, even when an
-        # unheld counteroutcome becomes eligible one control tick later.
-        assigned = set().union(*self.active_groups.values()) if self.active_groups else set()
-        recovering_additions = sorted((monitored - assigned) & self._availability_fresh_pending)
-        for group, active in self.active_groups.items():
-            added = recovering_additions[: 200 - len(active)]
-            if not added:
-                continue
-            del recovering_additions[: len(added)]
-            active.update(added)
-            self.runtime.disconnect(added)
-            ws = self.sockets.get(group)
-            if ws is not None:
-                try:
-                    await ws.send(json.dumps({"operation": "subscribe", "assets_ids": added}))
-                    self._availability_subscribe_pending.difference_update(added)
-                except Exception:
-                    pass
-            self.stream_state(group, "AWAITING_BOOKS", self.streams.get(group, {}).get("error"))
-        # Compact only excess fragments, keeping complete groups undisturbed.
-        assigned = set().union(*self.active_groups.values()) if self.active_groups else set()
-        new_groups = (len(monitored - assigned) + 199) // 200
-        if len(self.tasks) + new_groups > (len(monitored) + 199) // 200 + 1:
-            for group in list(self.tasks):
-                if len(self.active_groups[group]) < 200:
-                    self.runtime.disconnect(self.active_groups[group])
-                    task = self.tasks.pop(group)
-                    task.cancel()
-                    await asyncio.gather(task, return_exceptions=True)
-                    self.active_groups.pop(group, None)
-                    self.streams.pop(group, None)
-        assigned = set().union(*self.active_groups.values()) if self.active_groups else set()
-        additions = sorted(monitored - assigned)
-        for i in range(0, len(additions), 200):
-            group = tuple(additions[i : i + 200])
-            self.active_groups[group] = set(group)
-            self.tasks[group] = asyncio.create_task(self.socket(group))
+        await sync_groups(self, monitored, {self: monitored}, SUBSCRIPTION_SEND_TIMEOUT)
+        for group in tuple(self.streams):
+            self.refresh_stream_readiness(group)
         self.runtime.release_unmonitored()
         errors = [v["error"] for v in self.streams.values() if v.get("error")]
         current = errors[-1] if errors else None
@@ -1203,6 +1136,7 @@ class MarketService:
 
     def socket_closed(self, group):
         self.sockets.pop(group, None)
+        self._subscription_retries.pop(group, None)
 
     def baseline_consumers(self, group):
         return [self]
@@ -1287,12 +1221,17 @@ class MarketService:
                     service.capture.observe("availability", ids, "recovering")
                 for tid in ids:
                     service._availability_fresh_requested_at[tid] = now
-                    service._availability_subscribe_pending.discard(tid)
-            async with asyncio.timeout(SUBSCRIPTION_SEND_TIMEOUT):
-                await ws.send(json.dumps({"operation": "unsubscribe", "assets_ids": sorted(due)}))
-                if self.closed or not due.issubset(self.subscription_members(group)):
-                    return
-                await ws.send(json.dumps({"operation": "subscribe", "assets_ids": sorted(due)}))
+            requests = BaselineRequests((s, ids & due) for s, ids in subscriptions.items())
+            update = SubscriptionUpdate(due, due)
+            await update.send(
+                ws,
+                SUBSCRIPTION_SEND_TIMEOUT,
+                still_current=lambda: not self.closed
+                and due.issubset(self.subscription_members(group)),
+            )
+            if update.add:
+                return
+            requests.sent(due)
             entry = self.streams.get(group)
             if entry is not None:
                 entry["snapshotRetries"] = entry.get("snapshotRetries", 0) + 1
@@ -1313,6 +1252,23 @@ class MarketService:
                 for tid in self.subscription_members(group)
                 if tid not in self.unsupported_ticks and not self.runtime.books[tid].ready
             }
+            if periodic and missing:
+                # Reopens have their own 30 s escalation clock. Do not send a
+                # second pair in the same pass. A Nex gap still takes priority.
+                now = asyncio.get_running_loop().time()
+                for service in self.baseline_recovery_services():
+                    if service.closed or not service._availability_fresh_pending:
+                        continue
+                    waiting = missing & service._availability_fresh_pending
+                    if waiting:
+                        for tid in waiting & self.consumer_subscription_ids(service):
+                            at = service._availability_fresh_requested_at.get(tid)
+                            if (
+                                at is not None
+                                and now - at < FRESH_BASELINE_RECOVERY_SECONDS
+                                and not self.runtime.books[tid]._feed_resync
+                            ):
+                                missing.discard(tid)
             ids, gaps, retries = requests.collect(
                 asyncio.get_running_loop().time(), missing, periodic=periodic
             )
@@ -1320,9 +1276,8 @@ class MarketService:
                 return
             # Bound time holding the hub-wide lock. On a blocked send the
             # socket owner invalidates this group and reopens the connection.
-            async with asyncio.timeout(SUBSCRIPTION_SEND_TIMEOUT):
-                for op in ("unsubscribe", "subscribe"):
-                    await ws.send(json.dumps({"operation": op, "assets_ids": ids}))
+            requested = set(ids)
+            await SubscriptionUpdate(requested, requested).send(ws, SUBSCRIPTION_SEND_TIMEOUT)
             if gaps:
                 self.feed.counts["resyncRequests"] += gaps
                 self.feed.counts["resyncBatches"] += 1
@@ -1336,76 +1291,20 @@ class MarketService:
         # including unsubscribe-only for an unsupported price increment.
         async with self.subscription_lock:
             if tid in self.subscription_members(group):
-                async with asyncio.timeout(SUBSCRIPTION_SEND_TIMEOUT):
-                    await ws.send(json.dumps({"operation": "unsubscribe", "assets_ids": [tid]}))
-                    if tid not in self.unsupported_ticks:
-                        await ws.send(json.dumps({"operation": "subscribe", "assets_ids": [tid]}))
+                renew = set() if tid in self.unsupported_ticks else {tid}
+                await SubscriptionUpdate({tid}, renew).send(ws, SUBSCRIPTION_SEND_TIMEOUT)
 
     async def receive(self, ws, group):
-        """Keep processing quotes in order, even while individual assets resync."""
-        loop = asyncio.get_running_loop()
-        requests = SnapshotRequests()
-        last_pong = next_ping = loop.time()
-        next_recovery = next_ping + RECOVERY_SECONDS
-
-        async def maintain():
-            nonlocal next_ping, next_recovery
-            now = loop.time()
-            if now >= next_ping:
-                if now - last_pong > RECOVERY_SECONDS:
-                    self.feed.counts["textHeartbeatTimeouts"] += 1
-                    raise ConnectionError("市场文本心跳PONG超时")
-                async with asyncio.timeout(SUBSCRIPTION_SEND_TIMEOUT):
-                    await ws.send("PING")
-                self.streams[group]["lastPingAt"] = datetime.now(timezone.utc).isoformat()
-                next_ping = loop.time() + HEARTBEAT_SECONDS
-            periodic = now >= next_recovery
-            if periodic or now >= requests.deadline:
-                await self._request_snapshots(ws, group, requests, periodic)
-                if periodic:
-                    next_recovery = loop.time() + RECOVERY_SECONDS
-
-        while not self.closed:
-            await self.recover_consumer_baselines(group, ws)
-            self.refresh_stream_readiness(group)
-            await maintain()
-            deadline = min(next_ping, next_recovery, requests.deadline)
-            try:
-                async with asyncio.timeout_at(deadline):
-                    raw = await ws.recv()
-            except TimeoutError:
-                continue
-            self.streams[group]["lastReceivedAt"] = datetime.now(timezone.utc).isoformat()
-            if raw == "PONG":
-                last_pong = loop.time()
-                self.streams[group]["lastPongAt"] = datetime.now(timezone.utc).isoformat()
-                continue
-            if raw == "PING":
-                async with asyncio.timeout(SUBSCRIPTION_SEND_TIMEOUT):
-                    await ws.send("PONG")
-                continue
-            messages = _decode_market_frame(raw)
-            del raw
-            if not isinstance(messages, list):
-                messages = [messages]
-            for index in range(len(messages)):
-                # Re-read membership after every yield. Don't retain a decoded
-                # snapshot burst on an idle connection until the next frame.
-                changed = self.message(messages[index], self.subscription_members(group))
-                messages[index] = None
-                if changed is not None:
-                    entry = self.streams[group]
-                    if entry["state"] != "AWAITING_BOOKS":
-                        self.stream_state(group, "AWAITING_BOOKS", entry.get("error"))
-                    if isinstance(changed, set):
-                        requests.add(changed, loop.time())
-                    else:
-                        await self._refresh_tick_subscription(ws, group, changed)
-                await asyncio.sleep(0)
-                if index + 1 < len(messages) and loop.time() >= min(next_ping, requests.deadline):
-                    await maintain()
-            del messages
-            self.refresh_stream_readiness(group)
+        stream = MarketStream(
+            self,
+            group,
+            ws,
+            decode=_decode_market_frame,
+            heartbeat=HEARTBEAT_SECONDS,
+            recovery=RECOVERY_SECONDS,
+            send_timeout=SUBSCRIPTION_SEND_TIMEOUT,
+        )
+        await stream.run()
 
     def _websocket_ssl_context(self):
         # Public connections share the same verified trust configuration for
@@ -1432,18 +1331,8 @@ class MarketService:
                         max_size=16 * 1024 * 1024,
                         ssl=self._websocket_ssl_context(),
                     ) as ws:
-                        self.socket_opened(group, ws)
                         try:
-                            async with asyncio.timeout(SUBSCRIPTION_SEND_TIMEOUT):
-                                await ws.send(
-                                    json.dumps(
-                                        {
-                                            "assets_ids": list(self.subscription_ids(group)),
-                                            "type": "market",
-                                            "custom_feature_enabled": True,
-                                        }
-                                    )
-                                )
+                            await send_initial(self, group, ws, SUBSCRIPTION_SEND_TIMEOUT)
                             connected_at = asyncio.get_running_loop().time()
                             self.stream_state(group, "AWAITING_BOOKS", previous_error)
                             await self.receive(ws, group)
@@ -1820,12 +1709,6 @@ class PublicMarketHub(MarketService):
         # baseline_consumers(group) is always a subset of these services.
         return tuple(self.services)
 
-    def socket_opened(self, group, ws):
-        self.sockets[group] = ws
-
-    def socket_closed(self, group):
-        self.sockets.pop(group, None)
-
     def socket_consumers(self, group):
         ids = self.active_groups.get(group, set())
         return [
@@ -1951,122 +1834,9 @@ class PublicMarketHub(MarketService):
                 protected_ids.intersection_update(monitored)
                 self.runtime.monitored = monitored
         services = [service for service in services if service in consumer_ids]
-        # Existing sockets are subscription slots. Removing one consumer's IDs
-        # changes subscriptions in place, so another consumer never reconnects
-        # merely because TEST was cleared or closed.
-        repack = False
-        retiring = {}
-        for group in list(self.tasks):
-            if self.active_groups[group] & monitored:
-                continue
-            repack |= bool(self.active_groups[group] - self.unsupported_ticks.keys())
-            self.active_groups[group] = set()
-            retiring[group] = self.tasks.pop(group)
-            retiring[group].cancel()
-        if retiring:
-            # Closing a socket removes all of its subscriptions. Drain empty
-            # sockets together: serial close handshakes can otherwise exceed
-            # the process shutdown grace period with a large public feed.
-            try:
-                await asyncio.gather(*retiring.values(), return_exceptions=True)
-            finally:
-                for group in retiring:
-                    self.active_groups.pop(group, None)
-                    self.streams.pop(group, None)
-        for group in list(self.tasks):
-            old = self.active_groups[group]
-            current = old & monitored
-            removed = old - current
-            repack |= bool(removed - self.unsupported_ticks.keys())
-            self.active_groups[group] = current
-            ws = self.sockets.get(group)
-            if removed and ws is not None:
-                try:
-                    await ws.send(
-                        json.dumps({"operation": "unsubscribe", "assets_ids": sorted(removed)})
-                    )
-                except Exception:
-                    # The socket's own heartbeat/retry loop owns reconnection.
-                    pass
-        # A large filter reduction can leave one token on every old socket.
-        # Retain the fullest sockets and move only excess fragments; unaffected
-        # subscriptions keep their connection and complete book baseline.
-        minimum_groups = (len(monitored) + 199) // 200
-        if repack and len(self.active_groups) > minimum_groups:
-            ordered = sorted(self.active_groups, key=lambda g: (-len(self.active_groups[g]), g))
-            protected_groups = {g for g in ordered if self.active_groups[g] & protected_ids}
-            retained = [g for g in ordered if g in protected_groups]
-            retained.extend(
-                [g for g in ordered if g not in protected_groups][
-                    : max(0, minimum_groups - len(retained))
-                ]
-            )
-            retained_groups = set(retained)
-            for group in ordered:
-                if group in retained_groups:
-                    continue
-                moving = sorted(self.active_groups[group])
-                # Stop the old owner before any await can deliver another old
-                # snapshot. Closing the socket also removes its subscriptions.
-                self.active_groups.pop(group, None)
-                self.runtime.disconnect(moving)
-                task = self.tasks.pop(group)
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-                self.streams.pop(group, None)
-                for destination in retained:
-                    active = self.active_groups[destination]
-                    added = moving[: 200 - len(active)]
-                    if not added:
-                        continue
-                    del moving[: len(added)]
-                    active.update(added)
-                    destination_ws = self.sockets.get(destination)
-                    if destination_ws is not None:
-                        try:
-                            await destination_ws.send(
-                                json.dumps({"operation": "subscribe", "assets_ids": added})
-                            )
-                        except Exception:
-                            pass
-                    self.stream_state(
-                        destination,
-                        "AWAITING_BOOKS",
-                        self.streams.get(destination, {}).get("error"),
-                    )
-        assigned = set().union(*self.active_groups.values()) if self.active_groups else set()
-        additions = sorted(monitored - assigned)
-        for group, active in self.active_groups.items():
-            added = additions[: 200 - len(active)]
-            if not added:
-                continue
-            del additions[: len(added)]
-            active.update(added)
-            ws = self.sockets.get(group)
-            if ws is not None:
-                try:
-                    await ws.send(json.dumps({"operation": "subscribe", "assets_ids": added}))
-                except Exception:
-                    pass
-            self.stream_state(group, "AWAITING_BOOKS", self.streams.get(group, {}).get("error"))
-        for i in range(0, len(additions), 200):
-            self._next_group += 1
-            group = (f"public-{self._next_group}",)
-            self.active_groups[group] = set(additions[i : i + 200])
-            self.tasks[group] = asyncio.create_task(self.socket(group))
-        for service in services:
-            pending = service._availability_subscribe_pending & consumer_ids[service]
-            for group, active in self.active_groups.items():
-                requested = pending & active
-                ws = self.sockets.get(group)
-                if requested and ws is not None:
-                    try:
-                        await ws.send(
-                            json.dumps({"operation": "subscribe", "assets_ids": sorted(requested)})
-                        )
-                        service._availability_subscribe_pending.difference_update(requested)
-                    except Exception:
-                        pass
+        await sync_groups(
+            self, monitored, consumer_ids, SUBSCRIPTION_SEND_TIMEOUT, protected=protected_ids
+        )
         self.runtime.release_unmonitored()
         for group in tuple(self.streams):
             self.refresh_stream_readiness(group)

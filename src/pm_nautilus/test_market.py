@@ -3,6 +3,7 @@
 import asyncio
 
 from .market import ORIGINAL_CONSUMER_ID_RULES, MarketService, PublicMarketHub
+from .market_stream import MarketConnection
 from .strategy import Runtime, TokenRegistry
 from .test_runtime import TestRuntime, TestTokenRegistry
 from .test_quotes import PreparedTestQuote
@@ -84,6 +85,44 @@ class TestMarketHub(PublicMarketHub):
         self._test_public_queries = TestPublicQueries()
         self._last_full_plan_at = None
         self.plan_debounces = 0
+
+    def _quotes_backed_up(self):
+        # The shared public runtime says TEST even with a LIVE consumer.
+        if (
+            self.closed
+            or not self.services
+            or any(
+                type(service) is not TestMarketService or service.closed
+                for service in self.services
+            )
+        ):
+            return False
+        return any(
+            isinstance(ws, MarketConnection) and ws.read_paused() is True
+            for ws in self.sockets.values()
+        )
+
+    async def _yield_to_quotes(self, budget):
+        """Give the sole readers time to drain their bounded transport queues.
+
+        Recheck every 50 ms. Spend at most one second of the sweep allowance per
+        page and charge actual overshoot. No network waits or HTTP retries here.
+        """
+        if budget <= 0 or not self._quotes_backed_up():
+            return 0.0
+        clock = asyncio.get_running_loop().time
+        started = clock()
+        spent = 0.0
+        cap = min(1.0, budget)
+        while spent < cap:
+            delay = min(0.05, cap - spent)
+            await asyncio.sleep(delay)
+            spent = max(spent + delay, clock() - started)
+            if not self._quotes_backed_up():
+                break
+        self.feed.counts["scanYieldPages"] += 1
+        self.feed.counts["scanYieldMs"] += round(spent * 1000)
+        return spent
 
     def _restored_catalog(self):
         # The first sweep used to retain a second full catalog alongside

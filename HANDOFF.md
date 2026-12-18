@@ -2,9 +2,14 @@
 
 [使用入口](README.md) · [架构与规则定位](docs/ARCHITECTURE.md) · [验证方法](docs/VALIDATION.md) · [部署与恢复](docs/DEPLOY.md)
 
-## 12 月 19 日发布版本
+## 12 月 19 日行情积压处理（待服务器验收）
 
-应用提交 [`1548165`](https://github.com/yvettemiranda/PM-NAUTILUS/commit/1548165b92138f7c498bdca22871d4e0aab090fa) · [双架构验证](https://github.com/yvettemiranda/PM-NAUTILUS/actions/runs/50354294812)。运行中的版本和当前状态请以服务器 `/api/health` 为准。其后的开发短测与说明更新不改变运行镜像。
+- 仅有 TEST 使用行情时，扫描遇到连接暂停读取会在两页之间短暂等待。减少重复合约比对、盘口更新与无效报价计算，保留原订阅范围、交易规则和心跳期限。
+- 登录后的行情诊断增加协议超时期间的读取、调度、线程 CPU 和进程主缺页采样。验收时对比扫描和平时的缺价时长、超时增量与发现新鲜度，详见[统计口径](docs/MARKET_COMPATIBILITY.md)。本机压力对照未验证服务器的实际表现。
+
+## 12 月 19 日已发布版本
+
+应用提交 [`1548165`](https://github.com/yvettemiranda/PM-NAUTILUS/commit/1548165b92138f7c498bdca22871d4e0aab090fa) · [双架构验证](https://github.com/yvettemiranda/PM-NAUTILUS/actions/runs/50354294812)。运行中的版本和当前状态请以服务器 `/api/health` 为准。本节仅描述该次发布。
 
 - 连接关闭立即撤销旧盘口，断线后不再处理已缓冲的快照和同批剩余消息。可成交盘口倒挂时，相关结果的买卖和估值等候恢复，确认结算独立推进。
 - 首次扫描只复用与新目录完全相符的单账户公开资料。行情诊断区分协议心跳、文本心跳和对端关闭。缺价仓位按成本暂计的数量显示在盈亏旁，历史曲线颜色只看有效观测。

@@ -44,3 +44,22 @@ test('market diagnostics keep socket timing separate from per-account book loss'
   assert.match(text, /心跳发送最大延迟 18 毫秒/);
   assert.match(text, /中断后恢复 3 次.*230 毫秒.*等待恢复 2 个.*740 毫秒/);
 });
+
+test('heartbeat diagnostics select the latest active group and account for missing observations', () => {
+  const {context, element} = pageHarness();
+  const streams = {
+    feed:{keepaliveTimeouts:12, keepaliveReadPause:4, keepaliveLoopLag:3,
+      keepaliveReadPauseAndLoopLag:2,keepaliveNoLocalSignal:2,scanYieldPages:3,scanYieldMs:900},
+    groups: [
+      {lastKeepaliveTimeout:{at:'2026-12-19T02:01:45+00:00',sampledReadPausedMs:850,
+        maxLoopLagMs:392,loopCpuPercent:95.1,majorFaults:7,scanObserved:true}},
+      {}, {lastKeepaliveTimeout:{at:'2026-12-19T01:59:41+00:00',sampledReadPausedMs:123}}
+    ],
+  };
+  context.renderMarketDiagnostics({executionMode:'TEST',marketScan:{diagnostics:{byProtocol:{},streams}}});
+  const text=element('#protocol-feed').textContent;
+  assert.match(text, /读取暂停 4.*调度延迟 3.*两者同时出现 2.*未见明显本机信号 2.*观测不足 1/);
+  assert.match(text, /暂停读取 850 毫秒.*调度延迟 392 毫秒.*95.1%.*主缺页 7 次.*采样时有扫描/);
+  assert.match(text, /等待行情处理 3 页.*累计 900 毫秒/);
+  assert.doesNotMatch(text,/暂停读取 123/);
+});

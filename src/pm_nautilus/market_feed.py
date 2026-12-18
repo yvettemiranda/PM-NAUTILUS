@@ -27,7 +27,7 @@ class MarketFeed:
             result["timing"] = self.timing.snapshot()
         return result
 
-    def closed_connection(self, exc):
+    def closed_connection(self, exc, observation=None):
         """Classify the initiator only. An echoed 1011 isn't a local timeout."""
         sent, received = exc.sent, exc.rcvd
         if received and (not sent or exc.rcvd_then_sent):
@@ -39,6 +39,9 @@ class MarketFeed:
         else:
             key = "otherLocalCloses"
         self.counts[key] += 1
+        if key == "keepaliveTimeouts" and observation is not None:
+            self.counts["keepalive" + observation["signal"]] += 1
+            return observation
 
     def hint(self, kind):
         """Don't postpone indefinitely when one event appears on many sockets."""

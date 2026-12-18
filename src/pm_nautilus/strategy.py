@@ -284,7 +284,7 @@ class Runtime:
             t.check_mode(self.mode)
             current = self.tokens.get(tid)
             t.check_update(changed.get(tid, current))
-            if current != t:
+            if current is not t and current != t:
                 changed[tid] = t
             elif tid in changed:
                 del changed[tid]
@@ -868,6 +868,17 @@ class Runtime:
         """Only the dispatch pass may persist a stop or cancel existing buys."""
         stop = StopLoss(**cycle["stop"])
         available_bids = b.bid.available() if self.mode == "TEST" else list(b.bid.external.items())
+        # Disabled stops cannot change on a quote. Keep legacy partial rows
+        # on the normalization path and never bypass a pending forced exit.
+        if (
+            self.mode == "TEST"
+            and not stop.enabled
+            and stop.state == "WATCHING"
+            and vars(stop) == cycle["stop"]
+        ):
+            if dispatch:
+                cycle["stop"] = vars(stop).copy()
+            return stop, available_bids
         bid = max((p for p, q in available_bids if q), default=None)
         stop.observe(bid, b.bid.version, self.now, b.ready)
         if not dispatch:
@@ -914,8 +925,22 @@ class Runtime:
             if cached is not None and cached[0] == cache_key:
                 p = cached[1]
             else:
-                # Depth lists are needed only to compute a new preview. The key
-                # above already covers the book revision and TEST consumption.
+                # quote_reason checks missing sides first, then the price
+                # window. With both sides present and no TEST shadow, a public
+                # Ask above the cap cannot yield a preview at any depth.
+                counts = getattr(self, "quote_counts", None)
+                if (
+                    self.mode == "TEST"
+                    and not b.bid.consumed
+                    and not b.ask.consumed
+                    and any(b.ask.external.values())
+                    and any(b.bid.external.values())
+                    and min(b.ask.external) > self.preferences.max_price
+                ):
+                    if counts is not None:
+                        counts["ASK_ABOVE_MAX"] = counts.get("ASK_ABOVE_MAX", 0) + 1
+                    self._preview_cache[tid] = cache_key, None
+                    continue
                 if self.mode == "TEST":
                     bid = b.bid.available()
                     ask = b.ask.available()
@@ -931,7 +956,7 @@ class Runtime:
                     ask,
                     cash,
                     budget,
-                    quote_counts=getattr(self, "quote_counts", None),
+                    quote_counts=counts,
                 )
                 self._preview_cache[tid] = cache_key, p
             # The single BUY decision point for TEST and LIVE: never plan an

@@ -1215,10 +1215,19 @@ function renderMarketDiagnostics(dashboard) {
   const f = d.streams?.feed || {};
   const timing = d.streams?.timing;
   const gaps = d.heldBookGaps;
+  const lastTimeout = (d.streams?.groups || []).reduce((last, group) => {
+    const current = group.lastKeepaliveTimeout;
+    return current?.at && (!last || current.at > last.at) ? current : last;
+  }, null);
+  const classified = ["keepaliveReadPause", "keepaliveLoopLag", "keepaliveReadPauseAndLoopLag", "keepaliveNoLocalSignal"]
+    .reduce((total, key) => total + (f[key] || 0), 0);
   $("#protocol-feed").textContent = [
     `本次运行 · 序列缺口 ${formatCount(f.sequenceGaps)} · 换代 ${formatCount(f.epochChanges)} · 请求重订 ${formatCount(f.resyncRequests)} · 已恢复 ${formatCount(f.recoveredBooks)}`,
     `重订批次 ${formatCount(f.resyncBatches)} · 重试方向次数 ${formatCount(f.resyncRetries)} · 丢弃过旧快照 ${formatCount(f.staleBooks)} · 连接重试 ${formatCount(f.reconnects)} · 订阅变更发送失败 ${formatCount(f.subscriptionSendFailures)}`,
     `连接中断 · 协议心跳超时 ${formatCount(f.keepaliveTimeouts)} · 文本心跳超时 ${formatCount(f.textHeartbeatTimeouts)} · 对端关闭 1001 码 ${formatCount(f.peerGoingAway)} · 无关闭帧 ${formatCount(f.transportLosses)}`,
+    f.keepaliveTimeouts > 0 && `协议超时观测 · 读取暂停 ${formatCount(f.keepaliveReadPause)} · 调度延迟 ${formatCount(f.keepaliveLoopLag)} · 两者同时出现 ${formatCount(f.keepaliveReadPauseAndLoopLag)} · 未见明显本机信号 ${formatCount(f.keepaliveNoLocalSignal)} · 观测不足 ${formatCount(Math.max(0, f.keepaliveTimeouts - classified))}`,
+    lastTimeout && `当前分组最近一次协议超时采样 ${formatDate(lastTimeout.at)} · 估计暂停读取 ${formatCount(lastTimeout.sampledReadPausedMs)} 毫秒 · 最大调度延迟 ${formatCount(lastTimeout.maxLoopLagMs)} 毫秒 · 行情线程占单核 ${lastTimeout.loopCpuPercent ?? "—"}% · 进程主缺页 ${formatCount(lastTimeout.majorFaults)} 次 · ${lastTimeout.scanObserved ? "采样时有扫描" : "采样未见扫描"}`,
+    f.scanYieldPages > 0 && `扫描等待行情处理 ${formatCount(f.scanYieldPages)} 页 · 累计 ${formatCount(f.scanYieldMs)} 毫秒`,
     timing && `行情处理最长 ${formatCount(timing.maxFrameMs)} 毫秒 · 耗时至少 100 毫秒 ${formatCount(timing.framesAtLeast100ms)} / ${formatCount(timing.frames)} 帧 · 心跳发送最大延迟 ${formatCount(timing.maxPingDelayMs)} 毫秒`,
     gaps && `持仓盘口中断后恢复 ${formatCount(gaps.restored)} 次 · 最长 ${formatCount(gaps.maxRestoredMs)} 毫秒 · 等待恢复 ${formatCount(gaps.waiting)} 个${gaps.waiting ? "（最长已等 " + formatCount(gaps.oldestWaitingMs) + " 毫秒）" : ""}`,
     `新市场通知 ${formatCount(f.newMarketHints)} · 结算通知 ${formatCount(f.resolvedHints)}`,

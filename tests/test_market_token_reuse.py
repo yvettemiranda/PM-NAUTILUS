@@ -99,6 +99,52 @@ def test_multiple_tick_updates_in_one_publication_keep_original_disconnect():
     assert results[0] == results[1]
 
 
+def test_repeat_scan_reuses_long_catalog_keys_and_releases_page_before_next_fetch(tmp_path):
+    class Row(dict):
+        pass
+
+    async def run():
+        runtime = TestRuntime(tmp_path / "state.sqlite", clock=TestClock())
+        service = MarketService(runtime, transport=httpx.MockTransport(category_response))
+        service.sync_subscriptions = AsyncMock()
+        rows = []
+        checked = []
+
+        async def page(**params):
+            if params.get("after_cursor") == "tail":
+                assert rows[-1]() is None
+                return {"events": []}
+            row = Row(event())
+            ids = [str(10**76 + i) for i in range(2)]
+            if runtime.tokens:
+                assert all(tid is not runtime.tokens[tid].token_id for tid in ids)
+            row["markets"][0]["clobTokenIds"] = ids
+            rows.append(weakref.ref(row))
+            return {"events": [row], "next_cursor": "tail"}
+
+        confirm = service._confirm_supported_ticks
+
+        async def observe(tokens, *args):
+            if runtime.tokens:
+                for tid, token in tokens.items():
+                    assert token is runtime.tokens[tid]
+                    assert tid is token.token_id
+                    checked.append(tid)
+            await confirm(tokens, *args)
+
+        service.discovery_page = page
+        service._confirm_supported_ticks = observe
+        try:
+            await service.scan()
+            await service.scan()
+            assert len(checked) == 2
+        finally:
+            await service.close()
+            runtime.close()
+
+    asyncio.run(run())
+
+
 def scan_events():
     first = event(11)
     first["markets"] = [market_option(11)]

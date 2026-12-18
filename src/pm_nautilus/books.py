@@ -27,8 +27,15 @@ class Side:
         # Keep the existing level order even on reconnect. Empty shadow
         # depth is common and requires no per-level accounting.
         if snapshot:
-            if not self.consumed and self.external == incoming and 0 not in incoming.values():
-                return
+            if not self.consumed and 0 not in incoming.values():
+                if self.external == incoming:
+                    return
+                if self.external.keys() == incoming.keys():
+                    # Changed sizes only. Updating existing keys preserves their
+                    # insertion order, including on a reordered venue snapshot.
+                    self.external.update(incoming)
+                    self._content_version = None
+                    return
             incoming = {p: incoming.get(p, 0) for p in self.external.keys() | incoming.keys()}
         for p, qty in incoming.items():
             if self.external.get(p, 0) != qty:
@@ -57,6 +64,8 @@ class Side:
         return version
 
     def available(self):
+        if not self.consumed:
+            return [(p, q) for p, q in self.external.items() if q > 0]
         return [
             (p, q - self.consumed.get(p, 0))
             for p, q in self.external.items()

@@ -526,6 +526,10 @@ class MarketService:
     def _restored_catalog(self):
         return None
 
+    async def _yield_to_quotes(self, budget):
+        # Only the shared TEST service may defer discovery.
+        return 0.0
+
     async def scan(self):
         if self.closed:
             return
@@ -561,6 +565,7 @@ class MarketService:
         scan_versions = self._tick_versions.copy()
         after_cursor = None
         cursors = set()
+        yield_budget = 90.0
         try:
             try:
                 await self.categories_refresh()
@@ -613,7 +618,10 @@ class MarketService:
                             # Reuse only after fresh public validation. Restored rows
                             # cannot add a missing market or affect identity checks.
                             t = restored(t)
-                        tokens[t.token_id] = previous if previous == t else t
+                        # Reuse the long ID as the staging key as well as the Token.
+                        if previous == t:
+                            t = previous
+                        tokens[t.token_id] = t
                     checked_markets.update(
                         str(m["id"])
                         for m in event.get("markets") or []
@@ -622,12 +630,18 @@ class MarketService:
                 status["checkedMarketCount"] = len(checked_markets)
                 self.scan_status["eventCountScanned"] = len(seen)
                 cursor = payload.get("next_cursor")
+                # Drop the raw event tree before decoding the next page.
+                del payload, page, event
                 if cursor is None:
                     break
                 if not isinstance(cursor, str) or not cursor or cursor in cursors:
                     raise ValueError("公开 Event keyset 游标没有前进")
                 cursors.add(cursor)
                 after_cursor = cursor
+                # Only between validated pages, never in the publication transaction.
+                # The loop rechecks close, generation and storage before fetching.
+                if yield_budget > 0 and self.sockets:
+                    yield_budget -= await self._yield_to_quotes(yield_budget)
             if self.closed or getattr(r.store, "generation", None) != generation:
                 return
             if not self.storage_available:
@@ -1341,7 +1355,7 @@ class MarketService:
         try:
             while not self.closed:
                 r.disconnect(self.subscription_ids(group))
-                connected_at = None
+                connected_at = ws = None
                 previous_error = self.streams.get(group, {}).get("error")
                 self.stream_state(group, "CONNECTING", previous_error)
                 try:
@@ -1354,6 +1368,8 @@ class MarketService:
                         create_connection=MarketConnection,
                     ) as ws:
                         try:
+                            if isinstance(ws, MarketConnection):
+                                ws.discovery_status = self.scan_status
                             await send_initial(self, group, ws, SUBSCRIPTION_SEND_TIMEOUT)
                             connected_at = asyncio.get_running_loop().time()
                             self.stream_state(group, "AWAITING_BOOKS", previous_error)
@@ -1375,7 +1391,12 @@ class MarketService:
                     retryable = isinstance(exc, (ConnectionClosed, ConnectionError, ValueError))
                     retryable = retryable or process_exception(exc) is None
                     if isinstance(exc, ConnectionClosed):
-                        self.feed.closed_connection(exc)
+                        sample = (
+                            ws.keepalive_observation if isinstance(ws, MarketConnection) else None
+                        )
+                        observed = self.feed.closed_connection(exc, sample)
+                        if observed is not None and group in self.streams:
+                            self.streams[group]["lastKeepaliveTimeout"] = observed
                     self.socket_error(group, "streamError", exc)
                     self.stream_state(group, "RECONNECTING", type(exc).__name__)
                     if not retryable:
@@ -1527,7 +1548,7 @@ class _PublicRuntime:
                 token = replace(token, tick=previous.tick)
             # Consumers already retain equal immutable Tokens. Keep the source
             # on that same object after resolving any in-flight WS tick change.
-            if previous == token:
+            if previous is token or previous == token:
                 continue
             if previous is not None and previous.tick != token.tick:
                 changed_ticks.add(tid)

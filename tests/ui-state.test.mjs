@@ -339,6 +339,40 @@ test('legacy normal snapshots keep figures and ready no-bid holdings stay before
  assert.equal(element('#valuation-note').hidden,true);
 });
 
+test('a mode switch hides the previous cash breakdown before the next reply',()=>{
+ const page=pageHarness();seedTestDashboard(page);
+ page.context.applyDashboardForTest(costBasisDashboard([normalPosition(1)]));
+ assert.match(page.element('#cash-note').textContent,/81.00U/);
+ page.element('#mode-toggle').handlers.click();
+ assert.equal(page.element('#cash-note').textContent,'账户未核对');
+});
+
+test('wallet expiry hides previously rendered funds even if the dashboard and wallet requests both stall',()=>{
+ const page=pageHarness();seedTestDashboard(page);const {ui,context,element}=page;
+ ui.displayMode='LIVE';
+ ui.wallet={configured:true,unlocked:true,enabled:true,status:'PAUSED',readiness:{ready:true}};
+ ui.walletAt=Date.now();
+ const snapshot=costBasisDashboard([normalPosition(1)],{executionMode:'LIVE',liveExecutionEnabled:true});
+ context.applyDashboardForTest(snapshot);
+ assert.equal(element('#total-funds').textContent,'97.00U');
+ assert.equal(element('#initial-capital').value,'81.00');
+ assert.match(element('#positions').innerHTML,/NORMAL_1/);
+ ui.walletAt-=21000;
+ context.drawCurve(); // A resize can hide the chart before the one-second status tick.
+ context.renderStatus();
+ assert.equal(element('#total-funds').textContent,'—');
+ assert.equal(element('#cash-note').textContent,'账户未核对');
+ assert.equal(element('#initial-capital').value,'');
+ assert.doesNotMatch(element('#positions').innerHTML,/NORMAL_1/);
+ assert.equal(ui.positionSnapshot,null);
+ assert.equal(page.requests.some(request=>request.options?.method==='POST'),false);
+ ui.walletAt=Date.now();
+ context.renderStatus();
+ assert.equal(element('#total-funds').textContent,'97.00U');
+ assert.equal(element('#initial-capital').value,'81.00');
+ assert.match(element('#positions').innerHTML,/NORMAL_1/);
+});
+
 test('locked unverified stale or mismatched LIVE snapshots hide new estimates and cached positions',()=>{
  for (const fault of ['locked','stale','read-error','unavailable','wrong-mode']) {
   const page=pageHarness();seedTestDashboard(page);const {ui,context,element}=page;
@@ -352,6 +386,7 @@ test('locked unverified stale or mismatched LIVE snapshots hide new estimates an
   if(fault==='unavailable')reply.positionsAvailable=false;
   if(fault==='wrong-mode')reply.executionMode='TEST';
   context.applyDashboardForTest(reply);
+  assert.equal(element('#initial-capital').value,'');
   assert.equal(element('#total-funds').textContent,'—');assert.equal(element('#net-pnl').textContent,'—');
   assert.equal(element('#positions').innerHTML.includes('NORMAL_1'),false);
   assert.equal(ui.positionSnapshot,null);assert.equal(element('#valuation-note').hidden,true);

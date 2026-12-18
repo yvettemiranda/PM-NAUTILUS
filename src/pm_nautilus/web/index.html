@@ -6,7 +6,7 @@
     <meta name="color-scheme" content="light" />
     <title>PM-NAUTILUS</title>
     <meta name="description" content="PM-NAUTILUS TEST and LIVE trading account interface." />
-    <link rel="stylesheet" href="/styles.css?v=20261214-protocol" />
+    <link rel="stylesheet" href="/styles.css?v=20261219-valuation" />
   </head>
   <body>
     <main class="app-shell">
@@ -339,7 +339,7 @@
       <div class="workspace">
       <div class="workspace-side">
       <section class="equity-panel" aria-label="资金概览">
-        <div id="net-pnl-label" class="equity-label">累计盈亏估算</div>
+        <div class="equity-label"><span id="net-pnl-label">累计盈亏估算</span><span id="valuation-summary" hidden></span></div>
         <div class="equity-head"><strong id="net-pnl">—</strong><span id="net-return"></span></div>
         <div class="curve-heading"><span>收益走势 <span id="curve-period">近 7 天</span></span><div class="curve-navigation"><button id="curve-older" type="button" aria-label="查看前一周"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 6-6 6 6 6"/></svg></button><button id="curve-newer" type="button" aria-label="查看后一周"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 6 6 6-6 6"/></svg></button><button id="curve-latest" type="button" hidden>回到最新</button></div></div>
         <button id="equity-chart" type="button" aria-label="近一周盈亏估算曲线，可左右拖动查看历史" aria-describedby="curve-help"><svg id="equity-svg" role="img" aria-label="盈亏估算曲线"></svg></button>
@@ -441,6 +441,6 @@
 
       <p id="message" role="status" aria-live="polite"></p>
     </main>
-    <script type="module" src="/app.js?v=20261214-protocol"></script>
+    <script type="module" src="/app.js?v=20261219-valuation"></script>
   </body>
 </html>

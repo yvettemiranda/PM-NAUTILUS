@@ -236,7 +236,8 @@ def test_unposted_buy_market_deferral_keeps_other_market_owned_sell_available(tm
     asyncio.run(run())
 
 
-def test_queued_sell_archive_before_post_preserves_owned_quantity_and_readiness(tmp_path):
+@pytest.mark.parametrize("reason", ["archive", "disconnect"])
+def test_queued_sell_market_change_before_post_preserves_quantity_and_readiness(tmp_path, reason):
     async def run():
         async with controlled_runtime(tmp_path / "queued-sell.sqlite") as runtime:
             sell_oid, sell_order = await prepared_sell(runtime)
@@ -247,12 +248,16 @@ def test_queued_sell_archive_before_post_preserves_owned_quantity_and_readiness(
             client._expected_venue_order_id = Mock(return_value=VenueOrderId("unavailable-exit"))
             retry = SimpleNamespace(run=AsyncMock())
 
-            async def archive_after_signing():
+            async def change_after_signing():
                 assert runtime.store.intent(sell_oid)["venue_id"] == "unavailable-exit"
-                mark_unavailable(runtime, item)
+                if reason == "archive":
+                    mark_unavailable(runtime, item)
+                else:
+                    assert runtime.books[item.token_id].ready
+                    runtime.disconnect([item.token_id])
                 return retry
 
-            client._retry_manager_pool.inner.acquire = AsyncMock(side_effect=archive_after_signing)
+            client._retry_manager_pool.inner.acquire = AsyncMock(side_effect=change_after_signing)
             client._retry_manager_pool.inner.release = AsyncMock()
             before_business = deepcopy(runtime.business)
             before_positions = [
@@ -322,6 +327,33 @@ def test_possible_post_market_error_preserves_uncertain_order_and_ownership(tmp_
             assert runtime.status == "PAUSED"
             assert not client.ready and not client.open_orders_clear
             assert "结果未确认" in runtime.store.get("live_error")
+            assert not runtime._test_queue_errors
+
+    asyncio.run(run())
+
+
+def test_only_disconnected_sell_deferred_until_new_snapshot(tmp_path):
+    async def run():
+        async with controlled_runtime(tmp_path / "recover-sell.sqlite") as runtime:
+            oid, order = await prepared_sell(runtime)
+            client = runtime.client
+            client._http_client = unsigned_sdk(runtime.tokens["1"])
+            client._sdk_terms.clear()
+            client._post_signed_order = AsyncMock()
+            client._expected_venue_order_id = Mock(return_value=VenueOrderId("offline-sell"))
+            await client._submit_limit_order(SimpleNamespace(order=order), None)
+            other = token(runtime, index=2)
+            runtime.add_tokens([other])
+            bids, asks = [(90_000, 100_000_000)], [(100_000, 10_000_000)]
+            runtime.books["2"].snapshot(bids, asks, runtime.now)
+            runtime.disconnect(["2"])
+            client._check_post_ready(oid)
+            runtime.disconnect(["1"])
+            with pytest.raises(MarketUnavailable):
+                client._check_post_ready(oid)
+            runtime.books["1"].snapshot(bids, asks, runtime.now)
+            client._check_post_ready(oid)
+            client._http_client._post.assert_not_called()
             assert not runtime._test_queue_errors
 
     asyncio.run(run())

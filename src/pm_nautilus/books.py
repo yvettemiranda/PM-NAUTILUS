@@ -21,8 +21,14 @@ class Side:
         return incoming
 
     def update(self, levels: list[Level], snapshot: bool = True):
-        incoming = self.validate(levels)
+        self._apply(self.validate(levels), snapshot)
+
+    def _apply(self, incoming, snapshot):
+        # Keep the existing level order even on reconnect. Empty shadow
+        # depth is common and requires no per-level accounting.
         if snapshot:
+            if not self.consumed and self.external == incoming and 0 not in incoming.values():
+                return
             incoming = {p: incoming.get(p, 0) for p in self.external.keys() | incoming.keys()}
         for p, qty in incoming.items():
             if self.external.get(p, 0) != qty:
@@ -31,15 +37,16 @@ class Side:
                 self._content_version = None
             # A reduction removes available public depth first. Consumed shadow size
             # remains up to new public size; later growth releases only the new size.
-            consumed = min(self.consumed.get(p, 0), qty)
-            if consumed:
-                self.consumed[p] = consumed
+            if p in self.consumed:
+                consumed = min(self.consumed[p], qty)
+                if consumed:
+                    self.consumed[p] = consumed
+                else:
+                    self.consumed.pop(p)
+            if qty:
+                self.external[p] = qty
             else:
-                self.consumed.pop(p, None)
-            self.external[p] = qty
-            if qty == 0:
                 self.external.pop(p, None)
-                self.consumed.pop(p, None)
 
     @property
     def version(self):
@@ -75,6 +82,16 @@ class Book:
     timestamp: int = 0
     revision: int = 0
 
+    def crossed(self) -> bool:
+        """Check the same executable depth as the strategy (LIVE has no shadow)."""
+        bids, asks = self.bid.external, self.ask.external
+        if not bids or not asks or max(bids) <= min(asks):
+            return False
+        # A consumed TEST level cannot provide the other leg of a trade.
+        return max((p for p, _ in self.bid.available()), default=0) > min(
+            (p for p, _ in self.ask.available()), default=1_000_000
+        )
+
     def best_ask_price(self) -> int | None:
         return min(
             (price for price, quantity in self.ask.external.items() if quantity), default=None
@@ -94,10 +111,12 @@ class Book:
         # Preserve shadow consumption; reject regressions again once ready.
         if self.ready and timestamp < self.timestamp:
             return False
-        Side.validate(bids)
-        Side.validate(asks)
-        self.bid.update(bids)
-        self.ask.update(asks)
+        # Both sides must validate before either can change. Apply the
+        # same validated mappings rather than reconstructing them twice.
+        bid_levels = Side.validate(bids)
+        ask_levels = Side.validate(asks)
+        self.bid._apply(bid_levels, True)
+        self.ask._apply(ask_levels, True)
         self.timestamp, self.ready = timestamp, True
         self.revision += 1
         return True

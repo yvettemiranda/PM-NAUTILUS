@@ -323,7 +323,9 @@ details > summary:hover { color: var(--text); }
 .equity-panel > #curve-note { order: 9; }
 .equity-panel > #portfolio-details { order: 10; }
 
-.equity-label { color: var(--muted); font-size: 13px; }
+.equity-label { display: flex; flex-wrap: wrap; gap: 2px 10px; color: var(--muted); font-size: 13px; }
+#valuation-summary { color: var(--warning); font-variant-numeric: tabular-nums; }
+.equity-label:has(#valuation-summary:not([hidden])) + .equity-head [data-tone] { color: var(--warning); }
 .equity-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; margin-top: 4px; }
 #net-pnl {
   min-width: 0; max-width: 100%;
@@ -435,10 +437,10 @@ details > summary:hover { color: var(--text); }
 #equity-svg text { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 .curve-line { fill: none; stroke: var(--accent); stroke-width: 1.6; stroke-linejoin: round; stroke-linecap: round; }
 .curve-point { fill: var(--accent); stroke: var(--surface); stroke-width: 1.5; }
-.equity-panel:has(#net-pnl[data-tone="negative"]) .curve-line { stroke: var(--negative); }
-.equity-panel:has(#net-pnl[data-tone="negative"]) .curve-point { fill: var(--negative); }
-.equity-panel:has(#net-pnl[data-tone="positive"]) .curve-line { stroke: var(--positive); }
-.equity-panel:has(#net-pnl[data-tone="positive"]) .curve-point { fill: var(--positive); }
+#equity-svg[data-tone="negative"] .curve-line { stroke: var(--negative); }
+#equity-svg[data-tone="negative"] .curve-point { fill: var(--negative); }
+#equity-svg[data-tone="positive"] .curve-line { stroke: var(--positive); }
+#equity-svg[data-tone="positive"] .curve-point { fill: var(--positive); }
 .curve-zero { stroke: var(--faint); stroke-dasharray: 3 4; }
 .curve-guide { stroke: var(--muted); stroke-width: 1; opacity: .5; }
 

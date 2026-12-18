@@ -128,6 +128,13 @@ def test_batch_order_repeated_levels_shadow_and_paused_owned_exit_match_original
                     ],
                 )
                 deliver(pair, msg, allowed, now)
+            # The 9¢ bid still crosses an executable 5¢ ask. Both consumers
+            # must hold the position until this ask is removed.
+            assert all(len(runtime.store.intents()) == 3 for runtime in pair[1].runtimes)
+            now += 1_000_000_000
+            msg["timestamp"] = str(now // 1_000_000)
+            msg["price_changes"] = [dict(asset_id="2", side="SELL", price="0.05", size="0")]
+            deliver(pair, msg, allowed, now)
             assert any(len(runtime.store.intents()) > 3 for runtime in pair[1].runtimes)
             for world in pair:
                 for runtime in world.runtimes:

@@ -25,6 +25,7 @@ const ui = {
   curveEnd: null,
   curveDrag: null,
   curveAccountVisible: null,
+  portfolioAccountVisible: null,
   curveGranularity: "H",
   wallet: null,
   walletAt: 0,
@@ -333,7 +334,13 @@ function testSuspendedNotice() {
 }
 
 function renderPortfolio(portfolio, positions = []) {
-  if (!liveAccountVisible()) { portfolio = null; positions = []; }
+  ui.portfolioAccountVisible = liveAccountVisible();
+  if (!ui.portfolioAccountVisible) { portfolio = null; positions = []; }
+  if (ui.displayMode === "LIVE") {
+    // The read-only balance in settings belongs to the same verified snapshot.
+    const cash = ui.portfolioAccountVisible ? ui.dashboard?.strategy?.availableCash : null;
+    $("#initial-capital").value = cash == null ? "" : Number(cash).toFixed(2);
+  }
   const value = (current, previous) => portfolio && current in portfolio ? portfolio[current] : portfolio?.[previous];
   setMoneyValue("#total-funds", value("estimatedTotalFunds", "totalFunds"));
   setMoneyValue("#available-cash", portfolio?.availableCash);
@@ -352,6 +359,12 @@ function renderPortfolio(portfolio, positions = []) {
   const unvalued = portfolio?.unvaluedPositionCount ?? 0;
   const failed = portfolio?.failedRedemptionCount ?? 0;
   $("#net-pnl-label").textContent = "累计盈亏估算";
+  const summary = $("#valuation-summary");
+  summary.textContent = [
+    unvalued ? `${formatCount(unvalued)} 笔按成本暂计` : "",
+    failed ? `${formatCount(failed)} 笔赎回待核查` : "",
+  ].filter(Boolean).join(" · ");
+  summary.hidden = !summary.textContent;
   $("#position-value-label").textContent = unvalued ? "持仓估算（含暂计成本）" : portfolio?.residualCount ? "持仓盘口估值（含尾仓）" : "当前买盘可卖估值";
   $("#unpriced-position-cost-item").hidden = !portfolio || !unvalued;
   $("#known-position-value-item").hidden = !portfolio || !unvalued;
@@ -1205,6 +1218,7 @@ function renderMarketDiagnostics(dashboard) {
   $("#protocol-feed").textContent = [
     `本次运行 · 序列缺口 ${formatCount(f.sequenceGaps)} · 换代 ${formatCount(f.epochChanges)} · 请求重订 ${formatCount(f.resyncRequests)} · 已恢复 ${formatCount(f.recoveredBooks)}`,
     `重订批次 ${formatCount(f.resyncBatches)} · 重试方向次数 ${formatCount(f.resyncRetries)} · 丢弃过旧快照 ${formatCount(f.staleBooks)} · 连接重试 ${formatCount(f.reconnects)} · 订阅变更发送失败 ${formatCount(f.subscriptionSendFailures)}`,
+    `连接中断 · 协议心跳超时 ${formatCount(f.keepaliveTimeouts)} · 文本心跳超时 ${formatCount(f.textHeartbeatTimeouts)} · 对端关闭 1001 码 ${formatCount(f.peerGoingAway)} · 无关闭帧 ${formatCount(f.transportLosses)}`,
     timing && `行情处理最长 ${formatCount(timing.maxFrameMs)} 毫秒 · 耗时至少 100 毫秒 ${formatCount(timing.framesAtLeast100ms)} / ${formatCount(timing.frames)} 帧 · 心跳发送最大延迟 ${formatCount(timing.maxPingDelayMs)} 毫秒`,
     gaps && `持仓盘口中断后恢复 ${formatCount(gaps.restored)} 次 · 最长 ${formatCount(gaps.maxRestoredMs)} 毫秒 · 等待恢复 ${formatCount(gaps.waiting)} 个${gaps.waiting ? "（最长已等 " + formatCount(gaps.oldestWaitingMs) + " 毫秒）" : ""}`,
     `新市场通知 ${formatCount(f.newMarketHints)} · 结算通知 ${formatCount(f.resolvedHints)}`,
@@ -1370,7 +1384,7 @@ function renderPreferences(preferences, strategy, force = false) {
   $("#max-market-duration").value = String(preferences.maxMarketDurationDays);
   $("#min-duration-value").textContent = String(preferences.minMarketDurationDays);
   $("#max-duration-value").textContent = String(preferences.maxMarketDurationDays);
-  $("#initial-capital").value = (ui.displayMode === "LIVE" ? strategy.availableCash : strategy.initialCapital) === null ? "" : Number(ui.displayMode === "LIVE" ? strategy.availableCash : strategy.initialCapital).toFixed(2);
+  if (ui.displayMode === "TEST") $("#initial-capital").value = strategy.initialCapital == null ? "" : Number(strategy.initialCapital).toFixed(2);
   $("#order-amount").value = Number(preferences.orderAmount).toFixed(2);
   renderCategories(preferences);
   updateSortToggle(preferences.candidateSortDirection);
@@ -1808,7 +1822,7 @@ function clearCurrentView({ responseError = null } = {}) {
   $("#order-amount").value = "";
   $("#category-options").replaceChildren();
   delete $("#category-options").dataset.markup;
-  renderPortfolio(null); renderPositions([]); renderTradeRecords(); drawCurve(); renderStatus();
+  renderCashNote(); renderPortfolio(null); renderPositions([]); renderTradeRecords(); drawCurve(); renderStatus();
   renderCandidates(); $("#redemption-status").textContent = "";
   renderModeControl();
   renderRunControls();
@@ -1887,7 +1901,11 @@ function renderStatus() {
     ? {run:"off",feed:"off",scan:"off",positions:"off",warning:testSuspendedNotice(),serviceWarning:""}
     : displayStatus(currentDashboard, { lastSuccess: ui.dashboardAt, error: ui.dashboardError });
   const curveVisible = ui.displayMode !== "LIVE" || liveAccountVisible();
-  if (ui.curveAccountVisible !== curveVisible) drawCurve();
+  // A resize can redraw the chart before the timer notices wallet expiry.
+  // Invalidate the other figures independently, even during a network outage.
+  if (ui.displayMode === "LIVE" && ui.dashboard && ui.portfolioAccountVisible !== curveVisible) {
+    refreshWalletDependentViews();
+  } else if (ui.curveAccountVisible !== curveVisible) drawCurve();
   const records = ui.tradeRecordsLocked || ui.displayMode === "LIVE" && ui.dashboard?.positionsAvailable === false ? "locked" : ui.tradeRecordsError ? "error" : ui.tradeRecordsLoadedAt ? "ready" : ui.tradeRecordsLoading ? "waiting" : "unknown";
   for (const [id, value] of [["run-dot", state.run], ["positions-dot", state.positions || state.feed], ["market-dot", state.scan], ["records-dot", records]]) {
     const dot = $(`#${id}`); dot.dataset.state = value;
@@ -1979,6 +1997,10 @@ function drawCurve() {
   const windowPoints = curveWindowPoints(curvePoints(), view);
   const segments = curveSegments(windowPoints);
   const valid = segments.flat().filter(point => point.at >= view.from && point.at <= view.to);
+  // The current estimate may include unpriced positions at cost. Only observed
+  // samples in the displayed window determine the historical chart's color.
+  const observed = Number(valid.at(-1)?.pnl);
+  svg.dataset.tone = observed > 0 ? "positive" : observed < 0 ? "negative" : "neutral";
   const w = Math.max(180, button.getBoundingClientRect().width), h = 200, left = 12, right = 12, top = 16, bottom = 28;
   svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
   svg.replaceChildren();
@@ -2024,9 +2046,7 @@ function drawCurve() {
   if (ui.chartIndex !== null) {
     add("line", {x1:x(selected.at),x2:x(selected.at),y1:top,y2:h-bottom,class:"curve-guide"});
   }
-  if (ui.chartIndex !== null || selected.incomplete) {
-    $("#curve-status").textContent = `有效观测 ${formatDate(selected.at)} · ${formatMoney(selected.pnl,true)}`;
-  }
+  $("#curve-status").textContent = `有效观测 ${formatDate(selected.at)} · ${formatMoney(selected.pnl,true)}`;
   const dateFormat = new Intl.DateTimeFormat("zh-CN", {month:"2-digit",day:"2-digit",...(ui.curveGranularity === "D" ? {timeZone:"UTC"} : {})});
   add("text", {x:left,y:h-4,"text-anchor":"start"}, dateFormat.format(view.from));
   if (view.to !== view.from) add("text", {x:w-right,y:h-4,"text-anchor":"end"}, dateFormat.format(view.to));

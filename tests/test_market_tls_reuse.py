@@ -6,6 +6,7 @@ import ssl
 import pytest
 
 from pm_nautilus.market import PublicMarketHub
+from pm_nautilus.market_stream import MarketConnection
 from test_market_efficiency import IdleSocket
 
 
@@ -24,6 +25,7 @@ def test_all_public_groups_share_one_verified_context(monkeypatch):
             assert url.startswith("wss://")
             contexts.append(kwargs.pop("ssl"))
             assert kwargs == {
+                "create_connection": MarketConnection,
                 "ping_interval": 10,
                 "ping_timeout": 10,
                 "max_size": 16 * 1024 * 1024,

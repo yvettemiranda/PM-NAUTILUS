@@ -8,7 +8,43 @@ Never enqueue decoded depth behind a reconnect or reuse an old membership set.
 import asyncio
 from datetime import datetime, timezone
 
+from websockets.asyncio.client import ClientConnection
+from websockets.protocol import State
+
 from .market_recovery import SnapshotRequests
+
+
+class MarketConnection(ClientConnection):
+    """Revoke depth on the owner loop before any other group can use it.
+
+    websockets 15 flushes the protocol via send_data() for peer closes and
+    local keepalive failures. A bare TCP loss can go straight to connection_lost.
+    Neither path should wait for a pending recv() or a close handshake.
+    """
+
+    on_disconnect = None
+
+    def _revoke(self):
+        callback, self.on_disconnect = self.on_disconnect, None
+        if callback is not None:
+            callback()
+
+    def send_data(self):
+        try:
+            super().send_data()
+        finally:
+            if self.state in (State.CLOSING, State.CLOSED):
+                self._revoke()
+
+    def connection_lost(self, exc):
+        super().connection_lost(exc)
+        self._revoke()
+
+    async def reject_buffered(self):
+        # close() is idempotent and reuses the original close deadline. Keep
+        # the library's original close code, reason and exception class.
+        await self.close()
+        raise self.protocol.close_exc from self.recv_exc
 
 
 class MarketStream:
@@ -67,6 +103,9 @@ class MarketStream:
                     raw = await ws.recv()
             except TimeoutError:
                 continue
+            # recv() can still yield queued frames after transport loss.
+            if isinstance(ws, MarketConnection) and ws.state is not State.OPEN:
+                await ws.reject_buffered()
             received = self.clock()
             self.stamp("lastReceivedAt")
             if raw == "PONG":
@@ -89,6 +128,10 @@ class MarketStream:
             previous = allowed = owner.subscription_members(group)
             for index in range(len(messages)):
                 if index:
+                    # A close during the preceding yield revoked the whole
+                    # group. No suffix may rebuild it from this older frame.
+                    if isinstance(ws, MarketConnection) and ws.state is not State.OPEN:
+                        await ws.reject_buffered()
                     current = owner.subscription_members(group)
                     if current is not previous:
                         allowed = set(allowed).intersection(current)

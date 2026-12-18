@@ -1269,6 +1269,14 @@ class LiveExecution(PolymarketExecutionClient):
             # Recheck after signing, pool waits, and immediately before every retry.
             # Existing SETTLEMENT intents use their separate confirmed-rights path.
             require_market(i["token_id"])
+            if o.side == OrderSide.SELL:
+                # A previously observed book can disconnect during signing
+                # or an HTTP retry. BUY already rechecks depth in buy_valid.
+                book = r.books.get(i["token_id"])
+                if book is not None and book.revision and not book.ready:
+                    from .market_availability import MarketUnavailable
+
+                    raise MarketUnavailable("卖出盘口已中断，等待新快照")
         token = r.tokens[i["token_id"]]
         token.check_mode("LIVE")
         terms = i.get("outbound_terms")

@@ -251,6 +251,31 @@ test('a trailing valuation gap keeps the observed point at its original time', (
   assert.match(page.element('#curve-note').textContent, /缺少完整估值/);
 });
 
+test('a temporary cost estimate cannot recolor or replace a recorded loss', () => {
+  const points = [sample(0, '-12'), sample(1, '-37.73'), sample(2, null)];
+  const page = chartPage({generation:'g', points});
+  const estimate = {knownTotalPnl:'121.52', estimatedTotalFunds:'1121.52',
+    unvaluedPositionCount:189, unpricedPositionCost:'217.09'};
+  page.context.renderPortfolio(estimate);
+  assert.equal(page.element('#net-pnl').textContent, '+121.52U');
+  assert.match(page.element('#valuation-summary').textContent, /189 笔按成本暂计/);
+  assert.equal(page.element('#valuation-summary').hidden, false);
+  page.context.drawCurve();
+  assert.equal(page.element('#equity-svg').dataset.tone, 'negative');
+  assert.match(page.element('#curve-status').textContent, /有效观测.*-37\.73U/);
+  assert.equal(points.at(-1).pnl, null);
+  page.context.renderPortfolio({...estimate, unvaluedPositionCount:0});
+  assert.equal(page.element('#valuation-summary').hidden, true);
+  assert.equal(page.element('#valuation-summary').textContent, '');
+  page.ui.performance.points = [sample(0, '1')];
+  page.context.drawCurve();
+  assert.equal(page.element('#equity-svg').dataset.tone, 'positive');
+  page.ui.performance.points = [sample(0, null)];
+  page.context.drawCurve();
+  assert.equal(page.element('#equity-svg').dataset.tone, 'neutral');
+  assertNoWrites(page);
+});
+
 test('locked, stale and mismatched LIVE views cannot render cached performance history', () => {
   for (const fault of ['locked', 'stale', 'wrong-mode']) {
     const page = chartPage();

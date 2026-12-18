@@ -41,7 +41,12 @@ def market_availability(r, token_id):
 def token_view(r, t):
     b = observed_book_reader(r)(t.token_id)
     unavailable = market_availability(r, t.token_id)
-    ready = b is not None and b.ready and t.token_id not in getattr(r, "market_recovering", set())
+    ready = (
+        b is not None
+        and b.ready
+        and not b.crossed()
+        and t.token_id not in getattr(r, "market_recovering", set())
+    )
     bid = ask = None
     if ready and not unavailable:
         bids = b.bid.available() if r.mode == "TEST" else list(b.bid.external.items())
@@ -99,7 +104,11 @@ def portfolio_view(r, position_limit=None, *, protocols=None):
         t = r.tokens[c["token_id"]]
         book = r.books[t.token_id]
         unavailable = market_availability(r, t.token_id)
-        ready = book.ready and t.token_id not in getattr(r, "market_recovering", set())
+        ready = (
+            book.ready
+            and not book.crossed()
+            and t.token_id not in getattr(r, "market_recovering", set())
+        )
         unavailable_count += bool(unavailable)
         not_ready_count += not unavailable and not ready
         value = None

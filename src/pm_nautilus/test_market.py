@@ -6,6 +6,7 @@ from .market import ORIGINAL_CONSUMER_ID_RULES, MarketService, PublicMarketHub
 from .strategy import Runtime, TokenRegistry
 from .test_runtime import TestRuntime, TestTokenRegistry
 from .test_quotes import PreparedTestQuote
+from .test_metadata import reuse_public_token
 from .test_public_queries import TestPublicQueries
 
 # A periodic (5 s control loop) TEST request may reuse a full plan this recent.
@@ -83,6 +84,27 @@ class TestMarketHub(PublicMarketHub):
         self._test_public_queries = TestPublicQueries()
         self._last_full_plan_at = None
         self.plan_debounces = 0
+
+    def _restored_catalog(self):
+        # The first sweep used to retain a second full catalog alongside
+        # the one decoded at boot. Never read from LIVE or between accounts.
+        if len(self.services) != 1:
+            return None
+        service = next(iter(self.services))
+        runtime = service.runtime
+        if (
+            service.closed
+            or type(runtime) is not TestRuntime
+            or type(runtime.tokens) is not TestTokenRegistry
+        ):
+            return None
+
+        def reuse(fresh):
+            if service.closed or service not in self.services or len(self.services) != 1:
+                return fresh
+            return reuse_public_token(runtime.tokens.get(fresh.token_id), fresh)
+
+        return reuse
 
     async def close(self):
         try:

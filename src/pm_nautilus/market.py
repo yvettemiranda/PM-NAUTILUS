@@ -33,7 +33,7 @@ from .market_availability import (
     verify_assets,
 )
 from .market_feed import MarketFeed
-from .market_stream import MarketStream
+from .market_stream import MarketConnection, MarketStream
 from .market_subscriptions import BaselineRequests, SubscriptionUpdate, send_initial, sync_groups
 from .store import observed_book_reader
 from .service_freshness import STALE_SECONDS
@@ -243,6 +243,8 @@ def normalize(
                 for t in (event.get("tags") or []) + (m.get("tags") or [])
                 if t.get("id") is not None
             }
+            category_ids, category_labels = tuple(tags), tuple(tags.values())
+            game_start = timestamp(m.get("gameStartTime") or event.get("startTime"))
             pair = [
                 Token(
                     tid,
@@ -260,9 +262,9 @@ def normalize(
                     event.get("title", ""),
                     m.get("question", ""),
                     event.get("slug", ""),
-                    tuple(tags),
-                    tuple(tags.values()),
-                    timestamp(m.get("gameStartTime") or event.get("startTime")),
+                    category_ids,
+                    category_labels,
+                    game_start,
                     independent_market=independent,
                     augmented_neg_risk=augmented,
                     protocol_version=version,
@@ -521,6 +523,9 @@ class MarketService:
             getattr(preferences, "includeAugmentedNegRisk", False),
         )
 
+    def _restored_catalog(self):
+        return None
+
     async def scan(self):
         if self.closed:
             return
@@ -549,6 +554,7 @@ class MarketService:
         status.pop("storageDeferred", None)
         self.scan_status.update(scanning=True, lastError=None)
         tokens = {}
+        restored = self._restored_catalog() if not r.tokens else None
         seen = set()
         checked_markets = set()
         counters = {}
@@ -603,6 +609,10 @@ class MarketService:
                         previous = r.tokens.get(t.token_id)
                         t.check_update(previous)
                         t.check_update(tokens.get(t.token_id))
+                        if previous is None and restored is not None:
+                            # Reuse only after fresh public validation. Restored rows
+                            # cannot add a missing market or affect identity checks.
+                            t = restored(t)
                         tokens[t.token_id] = previous if previous == t else t
                     checked_markets.update(
                         str(m["id"])
@@ -1135,9 +1145,18 @@ class MarketService:
 
     def socket_opened(self, group, ws):
         self.sockets[group] = ws
+        if isinstance(ws, MarketConnection):
+
+            def revoke():
+                if self.sockets.get(group) is ws:
+                    self.runtime.disconnect(self.subscription_ids(group))
+
+            ws.on_disconnect = revoke
 
     def socket_closed(self, group):
-        self.sockets.pop(group, None)
+        ws = self.sockets.pop(group, None)
+        if isinstance(ws, MarketConnection):
+            ws.on_disconnect = None
         self._subscription_retries.pop(group, None)
 
     def baseline_consumers(self, group):
@@ -1332,6 +1351,7 @@ class MarketService:
                         ping_timeout=10,
                         max_size=16 * 1024 * 1024,
                         ssl=self._websocket_ssl_context(),
+                        create_connection=MarketConnection,
                     ) as ws:
                         try:
                             await send_initial(self, group, ws, SUBSCRIPTION_SEND_TIMEOUT)
@@ -1354,6 +1374,8 @@ class MarketService:
                     # HTTP 500/502/503/504). Auth errors and unknown bugs stay fatal.
                     retryable = isinstance(exc, (ConnectionClosed, ConnectionError, ValueError))
                     retryable = retryable or process_exception(exc) is None
+                    if isinstance(exc, ConnectionClosed):
+                        self.feed.closed_connection(exc)
                     self.socket_error(group, "streamError", exc)
                     self.stream_state(group, "RECONNECTING", type(exc).__name__)
                     if not retryable:

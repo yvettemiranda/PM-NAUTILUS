@@ -262,10 +262,13 @@ def test_ambiguous_broadcast_persists_identity_and_never_prepares_replacement(tm
     asyncio.run(run())
 
 
-def test_cash_arrived_before_native_settlement_is_not_counted_twice(tmp_path):
+@pytest.mark.parametrize("disconnected", [False, True])
+def test_cash_arrived_before_native_settlement_is_not_counted_twice(tmp_path, disconnected):
     async def run():
         async with controlled_runtime(tmp_path / "live.sqlite") as runtime:
-            _, claim = await own_settled_position(runtime)
+            t, claim = await own_settled_position(runtime)
+            if disconnected:
+                runtime.disconnect([t.token_id])
             wallet = ControlledWallet()
             wallet.result = {"status": "CONFIRMED", "amount": claim["amount"]}
             runtime.client._update_account_state = AsyncMock(

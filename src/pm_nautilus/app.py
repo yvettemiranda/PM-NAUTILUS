@@ -24,6 +24,7 @@ from .capture import CaptureRecorder
 from .depth_observer import DepthObserver
 from .capture_web import capture_router
 from .test_market import TestMarketHub as PublicMarketHub
+from .test_metadata import share_test_metadata
 from .test_market import create_market_service as MarketService
 from .redemption import RedemptionService
 from .position_custody import ledger_wallet_positions
@@ -168,9 +169,15 @@ def create_app(data_dir=None, public_data=True, test_clock=None):
             return MarketService(runtime, hub=hub, capture=recorder)
         return MarketService(runtime, hub=hub)
 
+    def new_test_runtime(path):
+        # With only TEST 1, no other owner can reuse cached public rows.
+        # Avoid retaining the entire encoded catalog alongside decoded tokens.
+        with share_test_metadata(test_accounts.count > 1):
+            return Runtime(path, clock=test_clock, storage_guard=storage_guard)
+
     lifecycle = RuntimeLifecycle(
         control,
-        new_test_runtime=lambda path: Runtime(path, clock=test_clock, storage_guard=storage_guard),
+        new_test_runtime=new_test_runtime,
         new_service=new_service,
         on_resolution=lambda runtime, service, wallet: RedemptionService(
             runtime, service, wallet
@@ -261,6 +268,7 @@ def create_app(data_dir=None, public_data=True, test_clock=None):
                     token is None
                     or token_id in getattr(runtime, "market_recovering", set())
                     or not runtime.books[token_id].ready
+                    or runtime.books[token_id].crossed()
                 ):
                     not_ready_positions += 1
             groups = service.stream_diagnostics()["groups"]

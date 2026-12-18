@@ -27,6 +27,19 @@ class MarketFeed:
             result["timing"] = self.timing.snapshot()
         return result
 
+    def closed_connection(self, exc):
+        """Classify the initiator only. An echoed 1011 isn't a local timeout."""
+        sent, received = exc.sent, exc.rcvd
+        if received and (not sent or exc.rcvd_then_sent):
+            key = "peerGoingAway" if received.code == 1001 else "peerOtherCloses"
+        elif sent and sent.code == 1011 and sent.reason == "keepalive ping timeout":
+            key = "keepaliveTimeouts"
+        elif not sent:
+            key = "transportLosses"
+        else:
+            key = "otherLocalCloses"
+        self.counts[key] += 1
+
     def hint(self, kind):
         """Don't postpone indefinitely when one event appears on many sockets."""
         now = monotonic()

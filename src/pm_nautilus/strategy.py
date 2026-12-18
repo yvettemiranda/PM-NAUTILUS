@@ -227,7 +227,12 @@ class Runtime:
         )
 
     def market_can_trade(self, token_id):
-        return not self.market_is_unavailable(token_id) and token_id not in self.market_recovering
+        book = self.books.get(token_id)
+        return (
+            not self.market_is_unavailable(token_id)
+            and token_id not in self.market_recovering
+            and (book is None or not book.crossed())
+        )
 
     def require_market_tradeable(self, token_id):
         if not self.market_can_trade(token_id):

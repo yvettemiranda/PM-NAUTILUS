@@ -13,12 +13,14 @@ class PreparedTestQuote:
         if type(raw) is not dict or type(raw.get("event_type")) is not str:
             return False
         plain = (str, int, float, bool, type(None))
-        if any(type(raw.get(key)) not in plain for key in ("timestamp", "market")):
+        if type(raw.get("timestamp")) not in plain or type(raw.get("market")) not in plain:
             return False
 
         def level_ok(level):
-            return type(level) is dict and all(
-                type(level.get(key)) in plain for key in ("price", "size")
+            return (
+                type(level) is dict
+                and type(level.get("price")) in plain
+                and type(level.get("size")) in plain
             )
 
         if raw.get("event_type") == "book":

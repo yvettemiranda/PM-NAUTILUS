@@ -1,7 +1,10 @@
 """Bounded sharing of immutable public metadata decoded from TEST ledgers."""
 
 from collections import namedtuple
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import fields
+from functools import lru_cache
 from sys import getsizeof
 from threading import RLock
 from weakref import ref
@@ -45,6 +48,36 @@ def _weight(value, seen):
     return size
 
 
+@lru_cache(maxsize=4096)
+def _shared_text(value):
+    return value
+
+
+def _short_text(value):
+    # Bound both the number and size of public strings retained across reads.
+    return _shared_text(value) if type(value) is str and len(value) <= 256 else value
+
+
+def reuse_public_token(stored, fresh):
+    """Only plain immutable metadata with identical types and values may be shared."""
+    if type(stored) is not Token or stored != fresh:
+        return fresh
+    # Dataclass equality alone treats 0, False and 0.0 as interchangeable.
+    fresh_fields = vars(fresh)
+    for key, value in vars(stored).items():
+        if type(value) is not type(fresh_fields.get(key)):
+            return fresh
+        if type(value) is tuple:
+            if not all(type(v) is str for v in value):
+                return fresh
+        elif type(value) is Fees:
+            if type(value.rate) is not int or type(fresh.fees.rate) is not int:
+                return fresh
+        elif type(value) not in (str, bool, int, type(None)):
+            return fresh
+    return stored
+
+
 def _decode(token_id, payload, decoder):
     # Keep the original Store.tokens validation/construction order. A decoder
     # failure, malformed identity or otherwise invalid row is never memoized.
@@ -52,8 +85,19 @@ def _decode(token_id, payload, decoder):
     if data["token_id"] != token_id:
         raise ValueError("代币元数据身份与主键不一致")
     data["fees"] = Fees(**data["fees"])
-    data["category_ids"] = tuple(data["category_ids"])
-    data["category_labels"] = tuple(data["category_labels"])
+    for key in ("category_ids", "category_labels"):
+        data[key] = tuple(map(_short_text, data[key]))
+    for key in (
+        "event_id",
+        "market_id",
+        "condition_id",
+        "direction",
+        "event_title",
+        "question",
+        "slug",
+    ):
+        if key in data:
+            data[key] = _short_text(data[key])
     return Token(**data)
 
 
@@ -148,7 +192,20 @@ class TestMetadataMemo:
 
 
 _MEMO = TestMetadataMemo()
+_SHARE = ContextVar("share_test_metadata", default=True)
+
+
+@contextmanager
+def share_test_metadata(enabled):
+    """Scope cache admission to one synchronous TEST construction."""
+    previous = _SHARE.set(enabled)
+    try:
+        yield
+    finally:
+        _SHARE.reset(previous)
 
 
 def decode_test_token(token_id, payload, decoder):
+    if not _SHARE.get():
+        return _decode(token_id, payload, decoder)
     return _MEMO.decode(token_id, payload, decoder)

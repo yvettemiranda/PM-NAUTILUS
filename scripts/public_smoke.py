@@ -50,7 +50,8 @@ async def run():
             events = payload["events"]
         selected = []
         for event in events:
-            tokens = normalize(event)
+            # Match the TEST protocol scope even when the newest page is all V2.
+            tokens = normalize(event, include_v2=True)
             eligible = [
                 t for t in tokens if not static_reason(t, runtime.preferences, runtime.now, set())
             ]
@@ -75,6 +76,7 @@ async def run():
             "mode": runtime.mode,
             "status": runtime.status,
             "sampled_events": len(events),
+            "selected_protocols": sorted({t.protocol_version for t in selected}),
             "selected_events": len({t.event_id for t in selected}),
             "monitored_tokens": len(runtime.monitored),
             "ready_before_start": ready,
@@ -92,7 +94,12 @@ async def run():
         result["restart_cash_micros"] = restored.cash()
         restored.close()
         print(json.dumps(result, ensure_ascii=False, indent=2))
-        if not fills or not result["validation"]["ok"] or not result["restart_validation"]["ok"]:
+        if (
+            not fills
+            or not result["validation"]["ok"]
+            or not result["restart_validation"]["ok"]
+            or result["cash_micros"] != result["restart_cash_micros"]
+        ):
             raise RuntimeError("公开行情短测未形成有效模拟成交或核对未通过；不能报告成功")
     finally:
         if not service.closed:

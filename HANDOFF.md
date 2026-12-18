@@ -2,7 +2,15 @@
 
 [使用入口](README.md) · [架构与规则定位](docs/ARCHITECTURE.md) · [验证方法](docs/VALIDATION.md) · [部署与恢复](docs/DEPLOY.md)
 
-## 当前部署
+## 12 月 19 日发布版本
+
+应用提交 [`1548165`](https://github.com/yvettemiranda/PM-NAUTILUS/commit/1548165b92138f7c498bdca22871d4e0aab090fa) · [双架构验证](https://github.com/yvettemiranda/PM-NAUTILUS/actions/runs/50354294812)。运行中的版本和当前状态请以服务器 `/api/health` 为准。其后的开发短测与说明更新不改变运行镜像。
+
+- 连接关闭立即撤销旧盘口，断线后不再处理已缓冲的快照和同批剩余消息。可成交盘口倒挂时，相关结果的买卖和估值等候恢复，确认结算独立推进。
+- 首次扫描只复用与新目录完全相符的单账户公开资料。行情诊断区分协议心跳、文本心跳和对端关闭。缺价仓位按成本暂计的数量显示在盈亏旁，历史曲线颜色只看有效观测。
+- 以上更新不改变账本、交易参数或 LIVE 开关。检查时以实际账户偏好为准，不能用示例参数覆盖原账本。独立行情短测的 TEST 市场解析覆盖 V1 和 V2。
+
+## 12 月 15 日历史部署
 
 应用提交 [`29d751e7baa6584264ed6f49c550636e840f6d5d`](https://github.com/yvettemiranda/PM-NAUTILUS/commit/29d751e7baa6584264ed6f49c550636e840f6d5d) · [GitHub Actions](https://github.com/yvettemiranda/PM-NAUTILUS/actions/runs/49505909928)
 

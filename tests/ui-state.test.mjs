@@ -720,3 +720,42 @@ test('redemption details distinguish verified losses from small positive receiva
   assert.match(status, /小额应收 0.000099U/);
   assert.match(status, /小额应收 低于 0.000001U/);
 });
+
+test('a wallet read begun before backup restoration cannot replace the newly restored state', async () => {
+  const page = pageHarness(); seedLiveWallet(page);
+  const {ui, context, element} = page;
+  context.TextEncoder = TextEncoder; context.Blob = Blob;
+  ui.wallet = {configured: false, unlocked: false, enabled: false, status: 'UNCONFIGURED'};
+  let finish;
+  const old = walletReply(ui.wallet);
+  context.fetch = () => new Promise(resolve => { finish = resolve; });
+  const pending = context.loadLiveWallet();
+  element('#wallet-restore-file').files = [new Blob(['simulated backup'])];
+  element('#wallet-restore-password').value = 'controlled-test-password';
+  const restored = {configured: true, unlocked: false, enabled: false, status: 'LOCKED'};
+  context.fetch = async path => path.endsWith('/restore')
+    ? {...walletReply(restored), async json() { return restored; }}
+    : walletReply(ui.dashboard);
+  await element('#wallet-restore-form').handlers.submit({preventDefault() {}});
+  finish(old);
+  await pending;
+  assert.equal(ui.wallet.status, 'LOCKED');
+  assert.equal(element('#wallet-import-form').hidden, true);
+  assert.equal(element('#wallet-unlock-form').hidden, false);
+});
+
+for (const type of ['text/html', 'application/octet-stream']) {
+  test(`backup download validates ${type} before opening a writable file`, async () => {
+    const page = pageHarness(); seedLiveWallet(page);
+    const {context, element} = page;
+    let opened = false;
+    context.window.showSaveFilePicker = async () => ({async createWritable() { opened = true; return {}; }});
+    context.fetch = async () => ({
+      ok: true, headers: {get(key) { return key === 'content-type' ? type : null; }},
+      body: {async pipeTo() {}},
+    });
+    await element('#wallet-backup-form').handlers.submit({preventDefault() {}});
+    assert.equal(opened, type === 'application/octet-stream');
+    assert.equal(element('#message').className, opened ? 'success' : 'error');
+  });
+}

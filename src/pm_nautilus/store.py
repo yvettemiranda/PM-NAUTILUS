@@ -24,6 +24,10 @@ from .rules import Token, Fees
 
 _INTEGRITY_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pm-integrity")
 _BUSINESS_COLLECTIONS = ("cycles", "targets", "claims")
+_INTENTS = "SELECT order_id,payload FROM intents"
+_ACTIVE_INTENTS = _INTENTS + " WHERE json_extract(payload,'$.terminal')=0"
+_EVENT_INTENTS = _INTENTS + " WHERE event_id=?"
+_ACTIVE_EVENT_INTENTS = _ACTIVE_INTENTS + " AND event_id=?"
 # This bounds one stored metadata payload, never the number of markets/tokens.
 # Oversized input is rejected, not truncated or dropped during migration.
 _TOKEN_JSON_MAX_BYTES = 1024 * 1024
@@ -208,6 +212,17 @@ class Store:
             raise
 
     def _get_meta(self, key, default=None):
+        if key == "status":
+            # Read SQLite on every check, including during the same quote.
+            # Only skip JSON decoding for the exact canonical status bytes.
+            row = self.db.execute("SELECT value FROM meta WHERE key='status'").fetchone()
+            if row is None:
+                return default
+            if row[0] == '"RUNNING"':
+                return "RUNNING"
+            if row[0] == '"PAUSED"':
+                return "PAUSED"
+            return json.loads(row[0])
         row = self.db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
         return default if row is None else json.loads(row[0])
 
@@ -629,17 +644,15 @@ class Store:
         return mismatch is None
 
     def intents(self, active_only=False, event_id=None):
-        clauses = []
-        params = []
-        if active_only:
-            clauses.append("json_extract(payload,'$.terminal')=0")
-        if event_id is not None:
-            clauses.append("event_id=?")
-            params.append(event_id)
-        query = "SELECT order_id,payload FROM intents"
-        if clauses:
-            query += " WHERE " + " AND ".join(clauses)
-        return {r[0]: json.loads(r[1]) for r in self.db.execute(query, params)}
+        # Reuse the statement text only. Each candidate still sees preceding
+        # fills, cancellations and cash reservations in the current pass.
+        if event_id is None:
+            rows = self.db.execute(_ACTIVE_INTENTS if active_only else _INTENTS)
+        else:
+            rows = self.db.execute(
+                _ACTIVE_EVENT_INTENTS if active_only else _EVENT_INTENTS, (event_id,)
+            )
+        return {r[0]: json.loads(r[1]) for r in rows}
 
     def has_history(self):
         return self.db.execute("SELECT 1 FROM intents LIMIT 1").fetchone() is not None

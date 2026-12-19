@@ -142,3 +142,27 @@ test('expired midround state reloads a fresh first page and rebuilds older pagin
   assert.equal(requests[1].searchParams.get('cursor'),'g:1000');
   assert.deepEqual(Array.from(page.ui.tradeRecords,r=>r.firstSeq),[1000,999]);
 });
+
+test('history status reports a partial round until the last delta batch succeeds', async () => {
+  const page = setup(); await initial(page);
+  network(page, [partial(), pageData({head:'g:20', changesHead:'g:20', records:[row(20)]})]);
+  await page.context.loadTradeRecordsForTest();
+  assert.equal(page.element('#records-dot').dataset.state, 'waiting');
+  assert.match(page.element('#module-status-label').textContent, /同步中/);
+  assert.doesNotMatch(page.element('#module-status-detail').textContent, /已同步/);
+  await page.context.loadTradeRecordsForTest();
+  assert.equal(page.element('#records-dot').dataset.state, 'ready');
+  assert.match(page.element('#module-status-label').textContent, /已同步/);
+});
+
+test('a malformed success reply leaves the last successful history and cursor available to retry', async () => {
+  const page = setup(); await initial(page);
+  network(page, [partial()]);
+  await page.context.loadTradeRecordsForTest();
+  const records = page.ui.tradeRecords;
+  network(page, [{}]);
+  await page.context.loadTradeRecordsForTest({silent: true});
+  assert.equal(page.ui.tradeRecords, records);
+  assert.equal(page.ui.recordChangesCursor, 'g:10:20:12');
+  assert.equal(page.element('#records-dot').dataset.state, 'error');
+});

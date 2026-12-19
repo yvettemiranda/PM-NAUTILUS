@@ -2,6 +2,9 @@
 
 from operator import attrgetter
 
+from .config import SCALE
+from .rules import cost
+
 
 # Venue terms such as minimum size and tick can change independently of the
 # immutable identity needed to replay orders and locate a settlement claim.
@@ -34,6 +37,42 @@ def business_token_ids(business):
     return ids
 
 
+def check_pending_test_claim(business, token, claim, generation):
+    """A TEST settlement closes the entire cycle in one native fill."""
+    tid, condition = token.token_id, token.condition_id
+    event = claim.get("event_id")
+    cycle = business["cycles"].get(event) if isinstance(event, str) else None
+    rights, payouts = claim.get("rights"), claim.get("payouts")
+    if (
+        business["claims"].get(condition) is not claim
+        or condition not in business["settled"]
+        or claim.get("generation") != generation
+        or claim.get("state") not in ("IDENTIFIED", "CONFIRMED")
+        or not cycle
+        or cycle.get("token_id") != tid
+        or not isinstance(rights, dict)
+        or set(rights) != {tid}
+        or type(rights[tid]) is not int
+        or rights[tid] <= 0
+        or rights[tid] != cycle.get("quantity")
+        or type(claim.get("cost")) is not int
+        or claim["cost"] != cycle.get("cost")
+    ):
+        raise ValueError(f"模拟结算权利与持仓周期不一致 ({tid})")
+    # The unowned leg can be absent from retained token metadata. Its
+    # complementary payout is still part of the original resolution proof.
+    if (
+        not isinstance(payouts, dict)
+        or len(payouts) != 2
+        or tid not in payouts
+        or any(type(p) is not int or not 0 <= p <= SCALE for p in payouts.values())
+        or sum(payouts.values()) != SCALE
+        or type(claim.get("amount")) is not int
+        or claim["amount"] != cost(payouts[tid], rights[tid])
+    ):
+        raise ValueError(f"模拟结算权利与兑付金额不一致 ({tid})")
+
+
 def check_metadata(store, business, tokens, *, restore=False):
     """Before replay, load remaining closed business rows. During validation,
     check durable rows even when an in-memory token already exists.
@@ -55,6 +94,7 @@ def check_metadata(store, business, tokens, *, restore=False):
         raise ValueError(f"账本缺少可恢复的合约元数据 ({min(required)})")
     for condition, claim in business["claims"].items():
         if "token_id" not in claim:
+            # business_token_ids already rejected this for every pending claim.
             continue
         token = tokens[claim["token_id"]]
         if (
@@ -80,3 +120,5 @@ def check_metadata(store, business, tokens, *, restore=False):
                 raise ValueError(f"结算权利缺少所持方向的兑付值 ({tid})")
         if "unburned_rights" in claim and claim["unburned_rights"] != rights:
             raise ValueError(f"未销毁的结算权利与所持份额不一致 ({tid})")
+        if pending and store.mode == "TEST":
+            check_pending_test_claim(business, token, claim, store.generation)

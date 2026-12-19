@@ -156,3 +156,66 @@ def test_short_connections_back_off_and_invalidate_before_close(tmp_path, monkey
             runtime.close()
 
     asyncio.run(run())
+
+
+def test_replacement_socket_cannot_inherit_heartbeat_or_message_times(tmp_path):
+    runtime, _, _ = setup(tmp_path)
+    service = MarketService(runtime)
+    group = ("1",)
+    try:
+        service.stream_state(group, "READY")
+        service.streams[group].update(
+            lastReceivedAt="old",
+            lastPingAt="old",
+            lastPongAt="old",
+            lastKeepaliveTimeout={"signal": "ReadPause"},
+        )
+        service.stream_state(group, "RECONNECTING", "ConnectionClosedError")
+        service.stream_state(group, "CONNECTING", "ConnectionClosedError")
+        service.stream_state(group, "AWAITING_BOOKS")
+        assert service.streams[group] == {
+            "state": "AWAITING_BOOKS",
+            "error": None,
+            "lastKeepaliveTimeout": {"signal": "ReadPause"},
+        }
+    finally:
+        asyncio.run(service.close())
+        runtime.close()
+
+
+def test_setup_and_stream_timeouts_are_counted_separately(tmp_path, monkeypatch):
+    async def run():
+        runtime, _, _ = setup(tmp_path)
+        service = MarketService(runtime)
+        group = ("1",)
+        delays = []
+
+        class FailingSetup(IdleSocket):
+            async def __aenter__(self):
+                raise TimeoutError()
+
+        async def timeout(ws, group):
+            raise TimeoutError()
+
+        async def retry(delay):
+            delays.append(delay)
+            if len(delays) >= 2:
+                raise asyncio.CancelledError
+
+        sockets = iter([FailingSetup(), IdleSocket()])
+        monkeypatch.setattr("pm_nautilus.market.connect", lambda *a, **kw: next(sockets))
+        monkeypatch.setattr("pm_nautilus.market.asyncio.sleep", retry)
+        service.receive = timeout
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await service.socket(group)
+            assert service.feed.counts == {
+                "reconnects": 2,
+                "connectionSetupFailures": 1,
+                "streamOperationTimeouts": 1,
+            }
+        finally:
+            await service.close()
+            runtime.close()
+
+    asyncio.run(run())

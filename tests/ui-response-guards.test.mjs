@@ -189,3 +189,73 @@ test('a failed save keeps the later draft and does not claim it was stored', asy
   assert.equal(ui.preferences.orderAmount, profile.orderAmount);
   assert.match(element('#message').textContent, /controlled save failure/);
 });
+
+for (const [name, body] of [
+  ['empty', ''], ['proxy page', '<html>offline</html>'], ['invalid object', '{}'],
+]) {
+  test(`a 200 ${name} response cannot replace account data or confirm a reset`, async () => {
+    const {ui, context, element} = pageAt();
+    const previous = ui.dashboard;
+    ui.recordHead = 'g:20';
+    context.fetch = async () => ({ok: true, headers: {get() {}}, async text() { return body; }});
+    await element('#reset-test').handlers.click();
+    assert.equal(ui.dashboard, previous);
+    assert.equal(ui.recordHead, 'g:20');
+    assert.equal(element('#message').className, 'error');
+    assert.match(element('#message').textContent, /未确认/);
+    await context.loadDashboard();
+    assert.equal(ui.dashboard, previous);
+    assert.ok(ui.dashboardError);
+    assert.equal(element('#run-toggle').disabled, true);
+  });
+}
+
+test('a successful reset clears old positions, chart, balance and catch-up cursors before polling again', async () => {
+  const {ui, context, element} = pageAt();
+  ui.performance = {accountId: 1, generation: 'g', points: [{at: 1000, pnl: '5'}]};
+  ui.recordGeneration = 'g';
+  ui.recordChangesCursor = 'g:10:20:12';
+  ui.recordChangesFirstSeq = 10;
+  context.applyDashboardForTest({...snapshot(1), positionCount: 1,
+    positions: [{tokenId: 'abc', marketQuestion: 'OLD_POSITION', quantity: '1', targetSellPrices: []}],
+    portfolio: {totalFunds: '105', availableCash: '99'},
+  });
+  context.drawCurve();
+  assert.match(element('#positions').innerHTML, /OLD_POSITION/);
+  assert.match(element('#curve-status').textContent, /有效观测/);
+  const reset = {...snapshot(1), generation: 'new', portfolio: {totalFunds: '100', availableCash: '100'}};
+  context.fetch = async path => {
+    if (path.startsWith('/api/test/reset')) return reply(reset);
+    throw new Error('offline');
+  };
+  await element('#reset-test').handlers.click();
+  assert.equal(ui.dashboard.generation, 'new');
+  assert.equal(ui.recordChangesCursor, null);
+  assert.equal(ui.recordChangesFirstSeq, null);
+  assert.doesNotMatch(element('#positions').innerHTML, /OLD_POSITION/);
+  assert.doesNotMatch(element('#curve-status').textContent, /有效观测/);
+  assert.match(element('#total-funds').textContent, /100/);
+  assert.match(element('#connection-warning').textContent, /中断/);
+});
+
+test('a confirmed start updates the whole account snapshot even when the following poll fails', async () => {
+  const {ui, context, element} = pageAt();
+  const started = {...snapshot(1), capitalEditable: false, strategy: {status: 'RUNNING', initialCapital: '100'}};
+  context.fetch = async path => {
+    if (path.startsWith('/api/test/start')) return reply(started);
+    throw new Error('offline');
+  };
+  await element('#run-toggle').handlers.click();
+  assert.equal(ui.dashboard.strategy.status, 'RUNNING');
+  assert.equal(element('#initial-capital').disabled, true);
+  assert.match(element('#connection-warning').textContent, /中断/);
+});
+
+test('the run button cannot claim a start when the server still reports paused', async () => {
+  const {ui, context, element} = pageAt();
+  context.fetch = async () => reply(snapshot(1));
+  await element('#run-toggle').handlers.click();
+  assert.equal(ui.strategyStatus, 'PAUSED');
+  assert.equal(element('#message').className, 'error');
+  assert.doesNotMatch(element('#message').textContent, /已开始/);
+});

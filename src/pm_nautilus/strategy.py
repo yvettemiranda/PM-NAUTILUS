@@ -16,7 +16,7 @@ from nautilus_trader.trading.strategy import Strategy
 from .config import SCALE, Preferences, micros
 from .execution import TestExecution
 from .market_timing import HeldBookGaps
-from .metadata_recovery import business_token_ids, check_metadata
+from .metadata_recovery import business_token_ids, check_metadata, check_pending_test_claim
 from .order_terms import normalize_sell, OrderTermsError
 from .order_planning import entry_order, exit_order
 from .native import Native, instrument_id, make_instrument, quantity, price
@@ -174,6 +174,7 @@ class Runtime:
         self._candidate_flushed_at = None
         self.evaluations = {}
         self._preview_cache = {}
+        self._preview_config = None
         self._time_sensitive_events = set()
         self._refresh_control = None
         self._refresh_events = {}
@@ -415,8 +416,7 @@ class Runtime:
         eligible = set()
         reasons = {}
         by_protocol = {"v1": 0, "v2": 0}
-        for tid, t in self._eligibility_candidates():
-            reason = static_reason(t, self.preferences, now, self.official_tags)
+        for tid, t, reason in self._eligibility_rows(self._eligibility_candidates(), now, reasons):
             if reason is None:
                 if t.condition_id in settled:
                     reason = "SETTLED"
@@ -429,7 +429,7 @@ class Runtime:
                 reasons[reason] = reasons.get(reason, 0) + 1
         self.eligibility_rejections = reasons
         self.eligible_by_protocol = by_protocol
-        # Recheck every token and its current/persisted cycle scope on every
+        # Recheck each eligible token's current/persisted cycle scope on every
         # tick. Exact ordered inputs preserve both dict and member-set order;
         # set equality alone would not prove the same grouping construction.
         ordered = tuple(eligible)
@@ -509,6 +509,10 @@ class Runtime:
         self.dirty.update(self._time_sensitive_events & self.events.keys())
         self._eligibility_group_signature = signature
         self._eligibility_group_events = self.events
+
+    def _eligibility_rows(self, candidates, now, reasons):
+        for tid, token in candidates:
+            yield tid, token, static_reason(token, self.preferences, now, self.official_tags)
 
     def _eligibility_candidates(self):
         """Tokens whose markets this account may monitor; every token here."""
@@ -897,9 +901,24 @@ class Runtime:
             self.store.save_business_event(self.business, eid)
         return stop, available_bids
 
+    def _preview_config_key(self):
+        preferences = self.preferences
+        if self.mode != "TEST" or type(preferences) is not Preferences:
+            return preferences.model_dump_json()
+        # Validated assignment replaces the field mapping. Also compare a
+        # detached copy so list edits in place invalidate the key immediately.
+        # Cache only the serialization, never cash, eligibility or order state.
+        fields = vars(preferences)
+        cached = self._preview_config
+        if cached is not None and cached[0] is fields and cached[1] == fields:
+            return cached[2]
+        key = preferences.model_dump_json()
+        self._preview_config = fields, deepcopy(fields), key
+        return key
+
     def _buy_candidate(self, eid, ids, cash, budget):
         opportunities = []
-        config_key = self.preferences.model_dump_json()
+        config_key = self._preview_config_key()
         for tid in ids:
             t = self.tokens[tid]
             b = self.books[tid]
@@ -1178,6 +1197,10 @@ class Runtime:
         if claim["state"] == "CREDITED" or self.active_intents(claim["event_id"]):
             return
         t = self.tokens[claim["token_id"]]
+        if self.mode == "TEST":
+            if claim["state"] != "CONFIRMED":
+                raise ValueError("模拟结算权利尚未确认")
+            check_pending_test_claim(self.business, t, claim, self.store.generation)
         self.submit(
             t, "SELL", claim["rights"][t.token_id], claim["payouts"][t.token_id], kind="SETTLEMENT"
         )

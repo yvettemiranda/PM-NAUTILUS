@@ -374,6 +374,11 @@ class MarketService:
 
     def stream_state(self, group, state, error=None):
         entry = self.streams.setdefault(group, {})
+        if state == "CONNECTING":
+            # A Pong from an earlier socket cannot attest to its replacement.
+            # Retain explicit historical diagnostics such as lastKeepaliveTimeout.
+            for field in ("lastReceivedAt", "lastPingAt", "lastPongAt"):
+                entry.pop(field, None)
         entry.update(state=state, error=error)
         errors = [v["error"] for v in self.streams.values() if v.get("error")]
         current = errors[-1] if errors else None
@@ -683,7 +688,11 @@ class MarketService:
                     tokens[tid] = replace(tokens[tid], tick=r.tokens[tid].tick)
             for tid in self.unsupported_ticks:
                 tokens.pop(tid, None)
-            merged = [replace(t, open=False) for tid, t in r.tokens.items() if tid not in tokens]
+            merged = [
+                replace(t, open=False) if t.open else t
+                for tid, t in r.tokens.items()
+                if tid not in tokens
+            ]
             merged.extend(tokens.values())
             del tokens
             r.add_tokens(merged, [t["id"] for t in self.categories])
@@ -1386,6 +1395,9 @@ class MarketService:
                         WS,
                         ping_interval=10,
                         ping_timeout=10,
+                        # Once depth is revoked, a stalled peer or paused reader
+                        # must not add another full heartbeat to every outage.
+                        close_timeout=2,
                         max_size=16 * 1024 * 1024,
                         ssl=self._websocket_ssl_context(),
                         create_connection=MarketConnection,
@@ -1420,6 +1432,10 @@ class MarketService:
                         observed = self.feed.closed_connection(exc, sample)
                         if observed is not None and group in self.streams:
                             self.streams[group]["lastKeepaliveTimeout"] = observed
+                    elif connected_at is None:
+                        self.feed.counts["connectionSetupFailures"] += 1
+                    elif isinstance(exc, TimeoutError):
+                        self.feed.counts["streamOperationTimeouts"] += 1
                     self.socket_error(group, "streamError", exc)
                     self.stream_state(group, "RECONNECTING", type(exc).__name__)
                     if not retryable:
@@ -1751,7 +1767,7 @@ class PublicMarketHub(MarketService):
                     and (include_augmented or not token.augmented_neg_risk)
                 }
                 closed = [
-                    replace(t, open=False)
+                    replace(t, open=False) if t.open else t
                     for tid, t in service.runtime.tokens.items()
                     if tid not in tokens
                 ]

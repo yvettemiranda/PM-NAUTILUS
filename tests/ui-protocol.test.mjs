@@ -12,7 +12,7 @@ test('market diagnostics distinguish discovery, quotes, holdings, delayed depth 
         byProtocol: {v2: {positions: 2, cost: '3', knownUnrealizedPnl: '-1'}},
         quoteCounts: {ASK_ABOVE_MAX: 22}, rejectionCounts: {GAME_START: 8},
         depthObservation: {delayMs: 250, byProtocol: {v2: {covered: 13}}},
-        streams: {feed: {sequenceGaps: 9, keepaliveTimeouts: 8, textHeartbeatTimeouts: 7, peerGoingAway: 6, transportLosses: 5}}, settlementError: 'UnverifiedResolution',
+        streams: {feed: {sequenceGaps: 9, keepaliveTimeouts: 8, textHeartbeatTimeouts: 7, peerGoingAway: 6, transportLosses: 5, peerOtherCloses: 4, otherLocalCloses: 3, connectionSetupFailures: 2, streamOperationTimeouts: 1}}, settlementError: 'UnverifiedResolution',
       },
     },
   };
@@ -25,6 +25,7 @@ test('market diagnostics distinguish discovery, quotes, holdings, delayed depth 
   assert.match(element('#protocol-quotes').textContent, /买价过高 22/);
   assert.match(element('#protocol-feed').textContent, /序列缺口 9/);
   assert.match(element('#protocol-feed').textContent, /协议心跳超时 8.*文本心跳超时 7.*1001 码 6.*无关闭帧 5/);
+  assert.match(element('#protocol-feed').textContent, /对端其他关闭 4.*本地其他关闭 3.*建连或初次订阅失败 2.*连接内操作超时 1/);
   assert.match(element('#protocol-depth').textContent, /V2.*深度充足 13/);
   context.renderMarketDiagnostics({...dashboard, executionMode: 'LIVE'});
   assert.equal(element('#market-diagnostics').hidden, true);

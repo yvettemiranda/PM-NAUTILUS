@@ -2,6 +2,7 @@
 
 from sqlite3 import Connection
 
+from . import strategy
 from .store import Store
 from .strategy import Runtime, TokenRegistry
 from .test_construction import close_test_runtime, construct_test_runtime
@@ -39,6 +40,7 @@ class TestRuntime(Runtime):
     def __init__(self, path, mode="TEST", clock=None, live_factory=None, storage_guard=None):
         if mode != "TEST":
             raise ValueError("TestRuntime仅适用于TEST模式")
+        self._static_rejections = None
         self.test_market_epoch = 0
         self._paused_dirty_capture = None
         self._test_can_defer = True
@@ -81,6 +83,65 @@ class TestRuntime(Runtime):
         owned = {cycle["token_id"] for cycle in self.business["cycles"].values()}
         owned.update(intent["token_id"] for intent in self.store.intents(active_only=True).values())
         return [(tid, self.tokens[tid]) for tid in sorted(owned) if tid in self.tokens]
+
+    def _eligibility_rows(self, candidates, now, reasons):
+        """Avoid walking the entire TEST catalog every five seconds.
+
+        Remember only provably stable rejections for at most five minutes.
+        Recheck all possible candidates in their original registry order. A
+        holding, settlement, outage, order or quote never enters this cache.
+        """
+        tokens = self.tokens
+        if (
+            type(self) is not TestRuntime
+            or self.mode != "TEST"
+            or type(tokens) is not TestTokenRegistry
+            or len(tokens) < 4096
+            or type(candidates) is not type({}.items())
+            or len(candidates) != len(tokens)
+            or "_eligibility_candidates" in self.__dict__
+        ):
+            self._static_rejections = None
+            yield from super()._eligibility_rows(candidates, now, reasons)
+            return
+        key = (
+            tokens.test_version,
+            self.preferences.model_dump_json(),
+            frozenset(self.official_tags),
+            strategy.static_reason,
+        )
+        cached = self._static_rejections
+        if cached is not None:
+            owner, signature, start, end, revisit, skipped = cached
+            if owner is tokens and signature == key and start <= now < end:
+                for tid in revisit:
+                    token = tokens[tid]
+                    yield (
+                        tid,
+                        token,
+                        strategy.static_reason(token, self.preferences, now, self.official_tags),
+                    )
+                for reason, count in skipped.items():
+                    reasons[reason] += count
+                return
+        self._static_rejections = None
+        end = now + 300_000_000_000
+        revisit, skipped = [], {}
+        for tid, token, reason in super()._eligibility_rows(candidates, now, reasons):
+            yield tid, token, reason
+            if revisit is None:
+                continue
+            if reason is not None and _stable_rejection(reason, token, now, end):
+                if reason in skipped:
+                    skipped[reason] += 1
+                    continue
+                # Keep the first occurrence to preserve reason insertion order.
+                skipped[reason] = 0
+            revisit.append(tid)
+            if len(revisit) > 32768:
+                revisit = None  # Bound memory when most of a large catalog qualifies.
+        if revisit is not None and skipped:
+            self._static_rejections = tokens, key, now, end, tuple(revisit), skipped
 
     def defer_native_quote(self, token):
         """A PAUSED TEST account keeps every Python quote but not its Nautilus copy.
@@ -314,3 +375,23 @@ def create_runtime(path, mode="TEST", clock=None, live_factory=None, storage_gua
     if mode == "TEST":
         return construct_test_runtime(TestRuntime, path, mode, clock, live_factory, storage_guard)
     return Runtime(path, mode, clock, live_factory, storage_guard)
+
+
+def _stable_rejection(reason, token, now, end):
+    """Conservative time bounds for rules.static_reason, never for a positive result."""
+    # At game start even an expired token may report a different failure.
+    if token.game_start_ns is not None and now < token.game_start_ns < end:
+        return False
+    if reason == "PROGRESS_BELOW_ZERO":
+        return token.opened_ns >= end
+    if reason == "PROGRESS_ABOVE_MAX":
+        return token.ends_ns >= end
+    return reason in (
+        "CLOSED",
+        "RESULT_COUNT",
+        "CATEGORY",
+        "GAME_START",
+        "DURATION_MISSING",
+        "DURATION_BELOW_MIN",
+        "DURATION_ABOVE_MAX",
+    )

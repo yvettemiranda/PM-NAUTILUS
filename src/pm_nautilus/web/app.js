@@ -152,6 +152,27 @@ function acceptViewResponse(data, target) {
   return false;
 }
 
+// A proxy may return an empty page, HTML or an error object with HTTP 200.
+// Validate before acknowledging writes or replacing any confirmed snapshot.
+function validApiResult(path, body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return false;
+  const endpoint = path.split("?")[0];
+  if (endpoint.startsWith("/api/live/wallet")) {
+    return typeof body.configured === "boolean" && typeof body.status === "string";
+  }
+  if (endpoint.endsWith("/trade-records")) {
+    return Array.isArray(body.records) && (body.changes == null || Array.isArray(body.changes));
+  }
+  if (endpoint.endsWith("/performance")) {
+    return body.series == null ? Array.isArray(body.points)
+      : Array.isArray(body.series.H) && Array.isArray(body.series.D);
+  }
+  // Dashboard, settings and run controls return the same account snapshot.
+  return ["TEST", "LIVE"].includes(body.executionMode) && typeof body.strategy?.status === "string" &&
+    Array.isArray(body.preferences?.marketTypes) && Array.isArray(body.positions) &&
+    Boolean(body.portfolio) && Array.isArray(body.marketScan?.events);
+}
+
 async function api(path, options = {}, target = viewContext()) {
   path = path.replace("/api/test/", `/api/${target.mode.toLowerCase()}/`);
   if (path.startsWith("/api/dashboard")) path += `${path.includes("?") ? "&" : "?"}mode=${target.mode}`;
@@ -169,16 +190,17 @@ async function api(path, options = {}, target = viewContext()) {
   });
   csrfToken = response.headers.get("x-pm-csrf") || csrfToken;
   const rawBody = await response.text();
-  let body = {};
-  if (rawBody) {
-    try {
-      body = JSON.parse(rawBody);
-    } catch {
-      body = { error: rawBody };
-    }
+  let body;
+  try {
+    body = JSON.parse(rawBody);
+  } catch {
+    // Keep proxy pages out of account data and user-facing error messages.
   }
   if (!response.ok) {
-    throw new Error(body.error || body.message || body.detail || `请求失败（${response.status}）`);
+    throw new Error(body?.error || body?.message || body?.detail || `请求失败（${response.status}）`);
+  }
+  if (!validApiResult(path, body)) {
+    throw new Error(options.method ? "服务器响应不完整，操作结果未确认，请刷新后核对。" : "服务器响应不完整，数据未更新。");
   }
   return body;
 }
@@ -700,6 +722,10 @@ $("#wallet-backup-form").addEventListener("submit", async (event) => {
       const error = await response.json();
       throw new Error(error.error || `备份失败（${response.status}）`);
     }
+    const type = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
+    if (type !== "application/octet-stream" || response.status === 206 || response.headers.get("content-length") === "0") {
+      throw new Error("未收到完整的备份文件，请核对服务器状态。");
+    }
     if (saveHandle && response.body) {
       const writable = await saveHandle.createWritable();
       await response.body.pipeTo(writable);
@@ -731,6 +757,7 @@ $("#wallet-restore-form").addEventListener("submit", async (event) => {
   if (!file || file.size > MAX_BACKUP_UPLOAD_BYTES) { showMessage("请选择有效的加密备份文件", true); return; }
   if (!window.confirm("只会恢复到空白 LIVE 账本。确认从这份备份恢复钱包和真实交易记录？")) return;
   ui.walletPending = true;
+  ui.walletEpoch += 1;
   const button = $("#wallet-restore");
   setButtonPending(button, true, "恢复中");
   renderLiveWallet();
@@ -747,7 +774,8 @@ $("#wallet-restore-form").addEventListener("submit", async (event) => {
     });
     csrfToken = response.headers.get("x-pm-csrf") || csrfToken;
     const wallet = await response.json();
-    if (!response.ok) throw new Error(wallet.error || `恢复失败（${response.status}）`);
+    if (!response.ok) throw new Error(wallet?.error || `恢复失败（${response.status}）`);
+    if (!validApiResult("/api/live/wallet/restore", wallet)) throw new Error("恢复结果未确认，请刷新钱包状态");
     ui.wallet = wallet;
     ui.walletAt = Date.now();
     ui.walletError = null;
@@ -1225,6 +1253,7 @@ function renderMarketDiagnostics(dashboard) {
     `本次运行 · 序列缺口 ${formatCount(f.sequenceGaps)} · 换代 ${formatCount(f.epochChanges)} · 请求重订 ${formatCount(f.resyncRequests)} · 已恢复 ${formatCount(f.recoveredBooks)}`,
     `重订批次 ${formatCount(f.resyncBatches)} · 重试方向次数 ${formatCount(f.resyncRetries)} · 丢弃过旧快照 ${formatCount(f.staleBooks)} · 连接重试 ${formatCount(f.reconnects)} · 订阅变更发送失败 ${formatCount(f.subscriptionSendFailures)}`,
     `连接中断 · 协议心跳超时 ${formatCount(f.keepaliveTimeouts)} · 文本心跳超时 ${formatCount(f.textHeartbeatTimeouts)} · 对端关闭 1001 码 ${formatCount(f.peerGoingAway)} · 无关闭帧 ${formatCount(f.transportLosses)}`,
+    `其他中断 · 对端其他关闭 ${formatCount(f.peerOtherCloses)} · 本地其他关闭 ${formatCount(f.otherLocalCloses)} · 建连或初次订阅失败 ${formatCount(f.connectionSetupFailures)} · 连接内操作超时 ${formatCount(f.streamOperationTimeouts)}`,
     f.keepaliveTimeouts > 0 && `协议超时观测 · 读取暂停 ${formatCount(f.keepaliveReadPause)} · 调度延迟 ${formatCount(f.keepaliveLoopLag)} · 两者同时出现 ${formatCount(f.keepaliveReadPauseAndLoopLag)} · 未见明显本机信号 ${formatCount(f.keepaliveNoLocalSignal)} · 观测不足 ${formatCount(Math.max(0, f.keepaliveTimeouts - classified))}`,
     lastTimeout && `当前分组最近一次协议超时采样 ${formatDate(lastTimeout.at)} · 估计暂停读取 ${formatCount(lastTimeout.sampledReadPausedMs)} 毫秒 · 最大调度延迟 ${formatCount(lastTimeout.maxLoopLagMs)} 毫秒 · 行情线程占单核 ${lastTimeout.loopCpuPercent ?? "—"}% · 进程主缺页 ${formatCount(lastTimeout.majorFaults)} 次 · ${lastTimeout.scanObserved ? "采样时有扫描" : "采样未见扫描"}`,
     f.scanYieldPages > 0 && `扫描等待行情处理 ${formatCount(f.scanYieldPages)} 页 · 累计 ${formatCount(f.scanYieldMs)} 毫秒`,
@@ -1752,9 +1781,13 @@ $("#run-toggle").addEventListener("click", async () => {
     }, target);
     if (!acceptViewResponse(response, target)) return;
     recordMutation();
-    ui.strategyStatus = response.strategy.status;
-    if (restoring) applyDashboard(response);
-    showMessage(restoring ? "TEST后台已恢复；全部账户保持暂停，未启动新增买入。" : wasRunning ? `${accountLabel(target)}已暂停新买入；已有仓位仍继续退出和赎回` : `${accountLabel(target)}已开始`);
+    applyDashboard(response);
+    const expectedStatus = restoring || wasRunning ? "PAUSED" : "RUNNING";
+    if (ui.strategyStatus !== expectedStatus || (restoring && testExecutionSuspended())) {
+      showMessage(`${accountLabel(target)}未达到请求的运行状态，请核对最新状态。`, true);
+    } else {
+      showMessage(restoring ? "TEST后台已恢复；全部账户保持暂停，未启动新增买入。" : wasRunning ? `${accountLabel(target)}已暂停新买入；已有仓位仍继续退出和赎回` : `${accountLabel(target)}已开始`);
+    }
     await loadDashboard();
   } catch (error) {
     if (!sameView(target)) return;
@@ -1793,12 +1826,11 @@ $("#reset-test").addEventListener("click", async () => {
     ui.visibleCandidateCount = 20;
     ui.configDirty = false;
     resetCurveView();
-    ui.performance = null; ui.performanceAt = 0; ui.recordLimit = 20; ui.recordCursor = null; ui.recordHead = null; ui.recordGeneration = null;
-    ui.tradeRecords = [];
-    ui.tradeRecordTotalCount = 0;
-    ui.tradeRecordsLoaded = false;
-    ui.tradeRecordsLoadedAt = 0;
-    renderTradeRecords();
+    ui.performance = null; ui.performanceAt = 0; ui.performanceError = null;
+    ui.recordLimit = 20;
+    clearTradeRecordView();
+    ui.tradeRecordsError = null;
+    applyDashboard(response);
     showMessage(`${accountLabel(target)}已彻底重置，并保持暂停状态`);
     await loadDashboard();
   } catch (error) {
@@ -1916,7 +1948,11 @@ function renderStatus() {
   if (ui.displayMode === "LIVE" && ui.dashboard && ui.portfolioAccountVisible !== curveVisible) {
     refreshWalletDependentViews();
   } else if (ui.curveAccountVisible !== curveVisible) drawCurve();
-  const records = ui.tradeRecordsLocked || ui.displayMode === "LIVE" && ui.dashboard?.positionsAvailable === false ? "locked" : ui.tradeRecordsError ? "error" : ui.tradeRecordsLoadedAt ? "ready" : ui.tradeRecordsLoading ? "waiting" : "unknown";
+  const syncingRecords = Boolean(ui.recordChangesCursor);
+  const records = ui.tradeRecordsLocked || ui.displayMode === "LIVE" && ui.dashboard?.positionsAvailable === false ? "locked"
+    : ui.tradeRecordsError ? "error" : syncingRecords ? "waiting"
+    : ui.tradeRecordsLoadedAt ? "ready" : ui.tradeRecordsLoading ? "waiting" : "unknown";
+  const recordsLabel = {ready:"已同步",error:"更新失败",waiting:syncingRecords ? "同步中" : "读取中",locked:"已锁定",unknown:"未读取"}[records];
   for (const [id, value] of [["run-dot", state.run], ["positions-dot", state.positions || state.feed], ["market-dot", state.scan], ["records-dot", records]]) {
     const dot = $(`#${id}`); dot.dataset.state = value;
     dot.setAttribute("role", "img"); dot.setAttribute("aria-label", {ready:"正常", waiting:"更新中", warning:id === "market-dot" ? "扫描需关注" : "有持仓报价不可用", unavailable:"报价不可用", error:"异常", off:"未运行", locked:"已锁定", unknown:"未确认"}[value]);
@@ -1940,7 +1976,7 @@ function renderStatus() {
   $("#run-state-label").textContent = state.run === "error" ? "需关注" : suspended ? "后台已停用" : readOnly ? "只读" : !ui.dashboardAt ? "未确认" : ui.strategyStatus === "RUNNING" ? "运行中" : "已暂停";
   const liveFeedSummary = groups.length ? `${groups.filter(g=>g.state === "READY").length}/${groups.length} 组就绪 · ${groups.reduce((n,g)=>n+g.readyBookCount,0)}/${groups.reduce((n,g)=>n+g.tokenCount,0)} 盘口完整` : state.feed === "unavailable" ? "当前没有可接收报价的订阅；停用持仓仍保留并低频核查。" : "当前没有已确认就绪的行情订阅。";
   const unavailableSummary = state.unavailableCount ? `另有 ${formatCount(state.unavailableCount)} 笔持仓的市场已停用或归档，报价不可用，处置安排待核查。` : "";
-  const info = ui.activeTab === "positions" ? ["行情", liveFeedSummary, ...(unavailableSummary ? [unavailableSummary] : []), ...groups.map((g,i)=>`组${i+1}：${g.state}，心跳 ${formatClock(g.lastPongAt)}${g.error ? `，${g.error}` : ""}`)] : ui.activeTab === "market" ? ["扫描", `最近完成 ${formatDate(s.lastScanAt)} · ${s.scanning ? "扫描中" : "等待下一轮"}`, s.lastError || s.categoryError || `监控 ${formatCount(ui.displayCandidateCount)} 个事件，当前可交易 ${formatCount(ui.candidateCount)} 个`] : ["记录", `最近成功 ${formatClock(ui.tradeRecordsLoadedAt || null)}`, ui.tradeRecordsError || (ui.tradeRecordsLoaded ? "记录已同步；无新成交也属于正常。" : "打开记录后读取")];
+  const info = ui.activeTab === "positions" ? ["行情", liveFeedSummary, ...(unavailableSummary ? [unavailableSummary] : []), ...groups.map((g,i)=>`组${i+1}：${g.state}，心跳 ${formatClock(g.lastPongAt)}${g.error ? `，${g.error}` : ""}`)] : ui.activeTab === "market" ? ["扫描", `最近完成 ${formatDate(s.lastScanAt)} · ${s.scanning ? "扫描中" : "等待下一轮"}`, s.lastError || s.categoryError || `监控 ${formatCount(ui.displayCandidateCount)} 个事件，当前可交易 ${formatCount(ui.candidateCount)} 个`] : ["记录", `最近成功 ${formatClock(ui.tradeRecordsLoadedAt || null)}`, ui.tradeRecordsError || (syncingRecords ? "正在同步后续交易记录。" : ui.tradeRecordsLoaded ? "记录已同步；无新成交也属于正常。" : "打开记录后读取")];
   const freshness = currentDashboard?.serviceFreshness;
   if (freshness && ui.dashboardAt && !ui.dashboardError && Date.now() - ui.dashboardAt <= 10000) {
     const key = ui.activeTab === "positions" ? "settlement" : ui.activeTab === "market" ? "discovery" : null;
@@ -1951,7 +1987,7 @@ function renderStatus() {
       info.push(`${label}：${status}；最近成功 ${formatDate(query.lastSuccessAt)}；连续失败 ${formatCount(query.consecutiveFailures)} 次${query.error ? `（${query.error}）` : ""}${query.affectedMarketCount ? `；影响 ${formatCount(query.affectedMarketCount)} 个市场` : ""}`);
     }
   }
-  $("#module-status-label").textContent = suspended ? "TEST后台已停用" : `${info[0]}${ui.activeTab === "records" ? ({ready:"已同步",error:"更新失败",waiting:"读取中",locked:"已锁定",unknown:"未读取"}[records]) : ({ready:"正常",error:"需关注",warning:"需关注",waiting:"更新中",unavailable:"报价不可用",off:"未连接",unknown:"未确认"}[ui.activeTab === "market" ? state.scan : state.feed])}${ui.activeTab === "positions" && state.unavailableCount ? ` · ${formatCount(state.unavailableCount)} 笔暂无报价` : ""}`;
+  $("#module-status-label").textContent = suspended ? "TEST后台已停用" : `${info[0]}${ui.activeTab === "records" ? recordsLabel : ({ready:"正常",error:"需关注",warning:"需关注",waiting:"更新中",unavailable:"报价不可用",off:"未连接",unknown:"未确认"}[ui.activeTab === "market" ? state.scan : state.feed])}${ui.activeTab === "positions" && state.unavailableCount ? ` · ${formatCount(state.unavailableCount)} 笔暂无报价` : ""}`;
   $("#module-status-detail").textContent = suspended ? testSuspendedNotice() : info.slice(1).join("\n");
 }
 

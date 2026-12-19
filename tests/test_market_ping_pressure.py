@@ -7,7 +7,7 @@ from datetime import datetime
 import pytest
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosedError
-from websockets.frames import Close, OP_PING, OP_PONG, Frame
+from websockets.frames import Close, OP_CLOSE, OP_PING, OP_PONG, Frame
 from websockets.protocol import State
 from websockets.http11 import Request
 from websockets.server import ServerProtocol
@@ -69,6 +69,7 @@ def test_real_keepalive_timeout_with_and_without_backpressure(monkeypatch, signa
 
         def local_connect(url, **kwargs):
             assert kwargs.pop("ping_interval") == kwargs.pop("ping_timeout") == 10
+            assert kwargs.pop("close_timeout") == 2
             kwargs.pop("ssl")
             return connect(
                 f"ws://127.0.0.1:{port}",
@@ -191,3 +192,57 @@ def test_echoed_close_and_reconnect_do_not_reuse_probe():
     )
     assert feed.closed_connection(ConnectionClosedError(None, frame)) is None
     assert feed.counts == {"peerOtherCloses": 1, "keepaliveTimeouts": 1}
+
+
+def test_stalled_peer_does_not_add_another_heartbeat_after_timeout(monkeypatch):
+    """An unresponsive socket must leave the way clear for a fresh subscription."""
+
+    async def run():
+        hub = PublicMarketHub()
+        group = ("1",)
+        hub.active_groups[group] = {"1"}
+        close_seen = asyncio.Event()
+
+        async def peer(reader, writer):
+            protocol = ServerProtocol()
+            try:
+                while data := await reader.read(65536):
+                    protocol.receive_data(data)
+                    for event in protocol.events_received():
+                        if isinstance(event, Request):
+                            protocol.send_response(protocol.accept(event))
+                            for packet in protocol.data_to_send():
+                                writer.write(packet)
+                            await writer.drain()
+                        elif event.opcode == OP_CLOSE:
+                            # Do not respond or send EOF. The client must time out.
+                            close_seen.set()
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(peer, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+
+        def local(url, **kwargs):
+            kwargs.pop("ssl")
+            # Accelerate only detection. Keep the actual production close deadline.
+            kwargs.update(ping_interval=0.1, ping_timeout=0.25, proxy=None)
+            return connect(f"ws://127.0.0.1:{port}", **kwargs)
+
+        def stop(group, key, exc):
+            assert isinstance(exc, ConnectionClosedError)
+            assert exc.sent == Close(1011, "keepalive ping timeout")
+            hub.closed = True
+
+        monkeypatch.setattr("pm_nautilus.market.connect", local)
+        monkeypatch.setattr(hub, "socket_error", stop)
+        try:
+            async with server:
+                await asyncio.wait_for(hub.socket(group), 6)
+            assert close_seen.is_set()
+            assert not hub.sockets
+            assert hub.feed.counts["keepaliveTimeouts"] == 1
+        finally:
+            await hub.close()
+
+    asyncio.run(run())

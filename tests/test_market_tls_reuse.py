@@ -28,6 +28,7 @@ def test_all_public_groups_share_one_verified_context(monkeypatch):
                 "create_connection": MarketConnection,
                 "ping_interval": 10,
                 "ping_timeout": 10,
+                "close_timeout": 2,
                 "max_size": 16 * 1024 * 1024,
             }
             if len(contexts) == 64:

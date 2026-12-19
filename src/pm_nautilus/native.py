@@ -130,10 +130,23 @@ class Native:
             component.start()
 
     def ensure_instrument(self, t):
-        iid = instrument_id(t)
+        self._register_instrument(t, instrument_id(t))
+
+    def _register_instrument(self, t, iid):
         if self.cache.instrument(iid) is None:
             self.data.process(make_instrument(t))
         self.owner.instrument_tokens[str(iid)] = t.token_id
+
+    def _quote_instrument(self, t):
+        # Reuse this publication's ID without retaining a token or skipping
+        # cache checks after eviction. Preserve custom registration hooks.
+        iid = instrument_id(t)
+        ensure = self.ensure_instrument
+        if getattr(ensure, "__func__", None) is _ORIGINAL_ENSURE:
+            self._register_instrument(t, iid)
+        else:
+            ensure(t)
+        return iid
 
     def _deferred(self, t):
         owner = self.owner
@@ -152,8 +165,7 @@ class Native:
         """
         if self._deferred(t):
             return
-        iid = instrument_id(t)
-        self.ensure_instrument(t)
+        iid = self._quote_instrument(t)
         if previous is not None and getattr(book, "_native_revision", None) == book.revision - 1:
             deltas = self._changed_levels(iid, book, previous)
             if deltas:
@@ -161,20 +173,24 @@ class Native:
                 book._native_revision = book.revision
                 return
         deltas = [OrderBookDelta.clear(iid, 0, book.timestamp, book.timestamp)]
-        values = [(OrderSide.BUY, p, q) for p, q in book.bid.external.items()]
-        values += [(OrderSide.SELL, p, q) for p, q in book.ask.external.items()]
-        for i, (side, p, q) in enumerate(values):
-            deltas.append(
-                OrderBookDelta(
-                    iid,
-                    BookAction.ADD,
-                    BookOrder(side, price(p), quantity(q), 0),
-                    128 if i == len(values) - 1 else 0,
-                    0,
-                    book.timestamp,
-                    book.timestamp,
+        remaining = len(book.bid.external) + len(book.ask.external)
+        for side, depth in (
+            (OrderSide.BUY, book.bid.external),
+            (OrderSide.SELL, book.ask.external),
+        ):
+            for p, q in depth.items():
+                remaining -= 1
+                deltas.append(
+                    OrderBookDelta(
+                        iid,
+                        BookAction.ADD,
+                        BookOrder(side, price(p), quantity(q), 0),
+                        0 if remaining else 128,
+                        0,
+                        book.timestamp,
+                        book.timestamp,
+                    )
                 )
-            )
         self.data.process(OrderBookDeltas(iid, deltas))
         book._native_revision = book.revision
 
@@ -185,10 +201,14 @@ class Native:
             (OrderSide.BUY, previous[0], book.bid.external),
             (OrderSide.SELL, previous[1], book.ask.external),
         ):
-            for p in sorted(old.keys() | new.keys()):
-                q = new.get(p, 0)
-                if old.get(p, 0) != q:
-                    changes.append((order_side, p, q))
+            if old == new:
+                continue
+            # Keep the same per-side ascending order, sorting only changes.
+            prices = [p for p, q in new.items() if old.get(p, 0) != q]
+            prices.extend(p for p, q in old.items() if q and p not in new)
+            prices.sort()
+            for p in prices:
+                changes.append((order_side, p, new.get(p, 0)))
         return [
             OrderBookDelta(
                 iid,
@@ -206,10 +226,19 @@ class Native:
         """Publish accepted public changes without rebuilding unchanged levels."""
         if self._deferred(t):
             return
-        iid = instrument_id(t)
-        self.ensure_instrument(t)
+        iid = self._quote_instrument(t)
         order_side = OrderSide.BUY if side == "BID" else OrderSide.SELL
-        values = list(dict(levels).items())
+        # The common one-level price_change has no duplicate prices to fold.
+        if (
+            type(levels) is list
+            and len(levels) == 1
+            and type(pair := levels[0]) is tuple
+            and len(pair) == 2
+            and type(pair[0]) is type(pair[1]) is int
+        ):
+            values = levels
+        else:
+            values = list(dict(levels).items())
         deltas = [
             OrderBookDelta(
                 iid,
@@ -230,3 +259,6 @@ class Native:
         for c in (self.strategy, self.execution, self.risk, self.data):
             if c is not None:
                 c.stop()
+
+
+_ORIGINAL_ENSURE = Native.ensure_instrument

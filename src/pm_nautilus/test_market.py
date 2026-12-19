@@ -7,6 +7,7 @@ from .market_stream import MarketConnection
 from .strategy import Runtime, TokenRegistry
 from .test_runtime import TestRuntime, TestTokenRegistry
 from .test_quotes import PreparedTestQuote
+from .test_discovery import scan_page
 from .test_metadata import reuse_public_token
 from .test_public_queries import TestPublicQueries
 
@@ -15,6 +16,8 @@ from .test_public_queries import TestPublicQueries
 # all consumers, so ten accounts produced about two complete plans a second.
 PERIODIC_PLAN_SECONDS = 5
 
+_ORIGINAL_GET = MarketService.get
+_ORIGINAL_PAGE = MarketService.discovery_page
 _ORIGINAL_MESSAGE = MarketService.message
 _ORIGINAL_SUBSCRIPTIONS = MarketService.desired_subscription_ids
 
@@ -85,8 +88,38 @@ class TestMarketHub(PublicMarketHub):
         self._test_public_queries = TestPublicQueries()
         self._last_full_plan_at = None
         self.plan_debounces = 0
+        self._scan_page_owner = None
 
-    def _quotes_backed_up(self):
+    async def _scan_page(self, **params):
+        # Discovery owns the lock. Direct callers (including concurrent public
+        # queries) must still receive the complete, unprojected JSON tree.
+        self._scan_page_owner = asyncio.current_task()
+        try:
+            return await self.discovery_page(**params)
+        finally:
+            self._scan_page_owner = None
+
+    def _decode_event_page(self, raw):
+        original = super()._decode_event_page
+        if (
+            type(self) is TestMarketHub
+            and self._scan_page_owner is not None
+            and self._scan_page_owner is asyncio.current_task()
+            and getattr(self.get, "__func__", None) is _ORIGINAL_GET
+            and getattr(self.discovery_page, "__func__", None) is _ORIGINAL_PAGE
+            and self.services
+            and all(
+                type(service) is TestMarketService
+                and not service.closed
+                and type(service.runtime) is TestRuntime
+                and service.runtime.mode == "TEST"
+                for service in self.services
+            )
+        ):
+            return scan_page(raw, original)
+        return original(raw)
+
+    def _quotes_backed_up(self, *, heartbeat=False):
         # The shared public runtime says TEST even with a LIVE consumer.
         if (
             self.closed
@@ -98,7 +131,8 @@ class TestMarketHub(PublicMarketHub):
         ):
             return False
         return any(
-            isinstance(ws, MarketConnection) and ws.read_paused() is True
+            isinstance(ws, MarketConnection)
+            and (ws.heartbeat_blocked() is True if heartbeat else ws.read_paused() is True)
             for ws in self.sockets.values()
         )
 
@@ -108,20 +142,31 @@ class TestMarketHub(PublicMarketHub):
         Recheck every 50 ms. Spend at most one second of the sweep allowance per
         page and charge actual overshoot. No network waits or HTTP retries here.
         """
-        if budget <= 0 or not self._quotes_backed_up():
+        return await self._wait_for_readers(budget, heartbeat=False)
+
+    async def _yield_to_heartbeat(self, budget):
+        """Let the reader reach a pending Pong before adding more catalog work."""
+        return await self._wait_for_readers(budget, heartbeat=True)
+
+    async def _wait_for_readers(self, budget, *, heartbeat):
+        if budget <= 0 or not self._quotes_backed_up(heartbeat=heartbeat):
             return 0.0
         clock = asyncio.get_running_loop().time
         started = clock()
         spent = 0.0
-        cap = min(1.0, budget)
+        cap = min(8.0 if heartbeat else 1.0, budget)
         while spent < cap:
             delay = min(0.05, cap - spent)
             await asyncio.sleep(delay)
             spent = max(spent + delay, clock() - started)
-            if not self._quotes_backed_up():
+            if not self._quotes_backed_up(heartbeat=heartbeat):
                 break
-        self.feed.counts["scanYieldPages"] += 1
-        self.feed.counts["scanYieldMs"] += round(spent * 1000)
+        if heartbeat:
+            self.feed.counts["scanHeartbeatWaits"] += 1
+            self.feed.counts["scanHeartbeatMs"] += round(spent * 1000)
+        else:
+            self.feed.counts["scanYieldPages"] += 1
+            self.feed.counts["scanYieldMs"] += round(spent * 1000)
         return spent
 
     def _restored_catalog(self):

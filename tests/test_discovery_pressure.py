@@ -180,3 +180,98 @@ def test_real_protocol_backpressure_resumes_without_losing_a_frame(tmp_path):
                 ws.connection_lost(None)
 
     asyncio.run(run())
+
+
+def test_only_delayed_protocol_ping_with_paused_reads_gets_a_reserve(tmp_path):
+    from websockets.protocol import State
+    from websockets.server import ServerProtocol
+    from test_market_buffered_close import connected
+
+    async def run():
+        async with world(tmp_path) as (hub, service, runtime):
+            ws = connected()
+            hub.sockets["group"] = ws
+            ws.transport.is_reading.return_value = False
+            try:
+                assert not ws.heartbeat_blocked()
+                waiter = await ws.ping()
+                assert not ws.heartbeat_blocked()
+                ws._pending_ping = (asyncio.get_running_loop().time() - 1, waiter)
+                ws.transport.is_reading.return_value = True
+                assert not ws.heartbeat_blocked()
+                ws.transport.is_reading.return_value = False
+                assert ws.heartbeat_blocked()
+                peer = ServerProtocol(state=State.OPEN)
+                peer.receive_data(ws.transport.write.call_args.args[0])
+                asyncio.get_running_loop().call_soon(
+                    ws.data_received, b"".join(peer.data_to_send())
+                )
+                assert await hub._yield_to_heartbeat(1) >= 0.05
+                assert waiter.done() and not waiter.cancelled() and not ws.heartbeat_blocked()
+                assert await hub._yield_to_heartbeat(1) == 0
+                assert hub.feed.counts["scanHeartbeatWaits"] == 1
+                assert hub.feed.counts["scanYieldPages"] == 0
+            finally:
+                ws.connection_lost(None)
+
+    asyncio.run(run())
+
+
+def test_heartbeat_wait_has_independent_bound_and_excludes_live(tmp_path, monkeypatch):
+    async def run():
+        async with world(tmp_path) as (hub, service, runtime):
+            ws = paused_socket(hub)
+            ws.heartbeat_blocked.return_value = True
+            waits = []
+
+            async def step(delay):
+                waits.append(delay)
+
+            monkeypatch.setattr(asyncio, "sleep", step)
+            assert await hub._yield_to_heartbeat(0) == 0
+            assert await hub._yield_to_heartbeat(90) == pytest.approx(8, abs=0.005)
+            assert sum(waits) <= 8.001
+            assert await hub._yield_to_heartbeat(0.12) == pytest.approx(0.12, abs=0.005)
+            other = Mock(spec=MarketService, closed=False)
+            hub.services.add(other)
+            try:
+                assert await hub._yield_to_heartbeat(90) == 0
+            finally:
+                hub.services.remove(other)
+            assert hub.feed.counts["scanHeartbeatWaits"] == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("interruption", ["generation", "cancel", "close", "resume"])
+def test_last_page_wait_rechecks_before_publishing(tmp_path, monkeypatch, interruption):
+    async def run():
+        async with world(tmp_path) as (hub, service, runtime):
+            ws = paused_socket(hub)
+            ws.read_paused.return_value = False
+            ws.heartbeat_blocked.side_effect = lambda: hub.discovery_page.await_count == 2
+
+            async def step(delay):
+                assert not hub.runtime.tokens and hub.discovery_page.await_count == 2
+                ws.heartbeat_blocked.side_effect = None
+                ws.heartbeat_blocked.return_value = False
+                if interruption == "cancel":
+                    raise asyncio.CancelledError
+                if interruption == "generation":
+                    hub.runtime.store.generation = "replaced"
+                if interruption == "close":
+                    hub.closed = True
+
+            monkeypatch.setattr(asyncio, "sleep", step)
+            try:
+                if interruption == "cancel":
+                    with pytest.raises(asyncio.CancelledError):
+                        await MarketService.scan(hub)
+                else:
+                    await MarketService.scan(hub)
+                assert bool(hub.runtime.tokens) is (interruption == "resume")
+                assert not hub.scan_status["scanning"] and not runtime.store.intents()
+            finally:
+                hub.closed = False
+
+    asyncio.run(run())

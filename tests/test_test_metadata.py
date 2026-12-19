@@ -250,3 +250,29 @@ def test_test_stores_share_only_immutable_values_live_still_uses_original_decode
     finally:
         for store in stores:
             store.close()
+
+
+def test_restored_test_metadata_compacts_only_validated_equivalent_values():
+    from pm_nautilus.test_metadata import _decode, _weight
+
+    first, second = token_set(2)
+    first = replace(first, token_id="9" * 77, category_ids=("23",), category_labels=("News",))
+    second = replace(second, fees=first.fees, category_ids=("23",), category_labels=("News",))
+
+    def decode(t):
+        return _decode(t.token_id, encoded(t), Store.decode_token_payload)
+
+    a, b = decode(first), decode(second)
+    assert a == first and b == second and a is not b
+    assert a.token_id is first.token_id
+    assert a.fees is b.fees and a.category_ids is b.category_ids
+    assert a.category_labels is b.category_labels and _weight(a, set()) > 0
+    assert weakref.ref(a)() is a
+    raw = asdict(first)
+    raw["fees"]["rate"] = float(a.fees.rate)
+    other = _decode(first.token_id, None, lambda _: raw)
+    assert type(other.fees.rate) is float and other.fees is not a.fees
+    invalid = asdict(first)
+    invalid["fees"]["enabled"] = int(a.fees.enabled)
+    with pytest.raises(ValueError):
+        _decode(first.token_id, None, lambda _: invalid)

@@ -91,6 +91,9 @@ def _record_storage(value):
     if type(value) is dict:
         return 96 + 40 * len(value) + sum(_record_storage(item) for item in value.values())
     if type(value) in (list, tuple):
+        if len(value) == 2 and type(value[0]) is int and type(value[1]) is int:
+            # A price and size have the same cost as the recursive path.
+            return 64 + 8 * 2 + 32 * 2
         return 64 + 8 * len(value) + sum(_record_storage(item) for item in value)
     if type(value) is msgspec.Raw:
         return 96 + len(value)

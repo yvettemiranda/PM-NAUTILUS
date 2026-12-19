@@ -1228,6 +1228,7 @@ function renderMarketDiagnostics(dashboard) {
     f.keepaliveTimeouts > 0 && `协议超时观测 · 读取暂停 ${formatCount(f.keepaliveReadPause)} · 调度延迟 ${formatCount(f.keepaliveLoopLag)} · 两者同时出现 ${formatCount(f.keepaliveReadPauseAndLoopLag)} · 未见明显本机信号 ${formatCount(f.keepaliveNoLocalSignal)} · 观测不足 ${formatCount(Math.max(0, f.keepaliveTimeouts - classified))}`,
     lastTimeout && `当前分组最近一次协议超时采样 ${formatDate(lastTimeout.at)} · 估计暂停读取 ${formatCount(lastTimeout.sampledReadPausedMs)} 毫秒 · 最大调度延迟 ${formatCount(lastTimeout.maxLoopLagMs)} 毫秒 · 行情线程占单核 ${lastTimeout.loopCpuPercent ?? "—"}% · 进程主缺页 ${formatCount(lastTimeout.majorFaults)} 次 · ${lastTimeout.scanObserved ? "采样时有扫描" : "采样未见扫描"}`,
     f.scanYieldPages > 0 && `扫描等待行情处理 ${formatCount(f.scanYieldPages)} 页 · 累计 ${formatCount(f.scanYieldMs)} 毫秒`,
+    f.scanHeartbeatWaits > 0 && `扫描等待心跳回复 ${formatCount(f.scanHeartbeatWaits)} 次 · 累计 ${formatCount(f.scanHeartbeatMs)} 毫秒`,
     timing && `行情处理最长 ${formatCount(timing.maxFrameMs)} 毫秒 · 耗时至少 100 毫秒 ${formatCount(timing.framesAtLeast100ms)} / ${formatCount(timing.frames)} 帧 · 心跳发送最大延迟 ${formatCount(timing.maxPingDelayMs)} 毫秒`,
     gaps && `持仓盘口中断后恢复 ${formatCount(gaps.restored)} 次 · 最长 ${formatCount(gaps.maxRestoredMs)} 毫秒 · 等待恢复 ${formatCount(gaps.waiting)} 个${gaps.waiting ? "（最长已等 " + formatCount(gaps.oldestWaitingMs) + " 毫秒）" : ""}`,
     `新市场通知 ${formatCount(f.newMarketHints)} · 结算通知 ${formatCount(f.resolvedHints)}`,

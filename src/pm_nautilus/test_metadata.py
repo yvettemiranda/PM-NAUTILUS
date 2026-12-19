@@ -12,6 +12,7 @@ from weakref import ref
 from .rules import Fees, Token
 
 
+_TOKEN_FIELDS = tuple(field.name for field in fields(Token))
 CACHE_SCHEMA_VERSION = 1
 # Ten TEST accounts load identical open-market metadata (about 28.6k tokens in
 # 2026-11, ~1.4 KB of budget each). When the budget is smaller than that set,
@@ -43,7 +44,7 @@ def _weight(value, seen):
     if type(value) is tuple:
         size += sum(_weight(item, seen) for item in value)
     elif type(value) in (Token, Fees):
-        size += getsizeof(value.__dict__)
+        # Slots are included in the shallow size of both dataclasses.
         size += sum(_weight(getattr(value, field.name), seen) for field in fields(value))
     return size
 
@@ -58,14 +59,24 @@ def _short_text(value):
     return _shared_text(value) if type(value) is str and len(value) <= 256 else value
 
 
+@lru_cache(maxsize=1024)
+def _shared_categories(values):
+    return values
+
+
+@lru_cache(maxsize=128)
+def _shared_fees(fees):
+    return fees
+
+
 def reuse_public_token(stored, fresh):
     """Only plain immutable metadata with identical types and values may be shared."""
     if type(stored) is not Token or stored != fresh:
         return fresh
     # Dataclass equality alone treats 0, False and 0.0 as interchangeable.
-    fresh_fields = vars(fresh)
-    for key, value in vars(stored).items():
-        if type(value) is not type(fresh_fields.get(key)):
+    for key in _TOKEN_FIELDS:
+        value = getattr(stored, key)
+        if type(value) is not type(getattr(fresh, key)):
             return fresh
         if type(value) is tuple:
             if not all(type(v) is str for v in value):
@@ -84,9 +95,18 @@ def _decode(token_id, payload, decoder):
     data = decoder(payload)
     if data["token_id"] != token_id:
         raise ValueError("代币元数据身份与主键不一致")
-    data["fees"] = Fees(**data["fees"])
+    if type(token_id) is str and type(data["token_id"]) is str:
+        # The registry already owns the equal, often 77-digit primary key.
+        data["token_id"] = token_id
+    fees = Fees(**data["fees"])
+    # Validate every row before sharing immutable, type-identical terms.
+    # Legacy numeric rates (including bool) must retain their original type.
+    data["fees"] = _shared_fees(fees) if type(fees.rate) is int else fees
     for key in ("category_ids", "category_labels"):
-        data[key] = tuple(map(_short_text, data[key]))
+        values = tuple(map(_short_text, data[key]))
+        if len(values) <= 8 and all(type(v) is str and len(v) <= 128 for v in values):
+            values = _shared_categories(values)
+        data[key] = values
     for key in (
         "event_id",
         "market_id",

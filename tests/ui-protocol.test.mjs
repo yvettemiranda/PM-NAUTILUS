@@ -49,7 +49,8 @@ test('heartbeat diagnostics select the latest active group and account for missi
   const {context, element} = pageHarness();
   const streams = {
     feed:{keepaliveTimeouts:12, keepaliveReadPause:4, keepaliveLoopLag:3,
-      keepaliveReadPauseAndLoopLag:2,keepaliveNoLocalSignal:2,scanYieldPages:3,scanYieldMs:900},
+      keepaliveReadPauseAndLoopLag:2,keepaliveNoLocalSignal:2,scanYieldPages:3,scanYieldMs:900,
+      scanHeartbeatWaits:2,scanHeartbeatMs:1250},
     groups: [
       {lastKeepaliveTimeout:{at:'2026-12-19T02:01:45+00:00',sampledReadPausedMs:850,
         maxLoopLagMs:392,loopCpuPercent:95.1,majorFaults:7,scanObserved:true}},
@@ -61,5 +62,6 @@ test('heartbeat diagnostics select the latest active group and account for missi
   assert.match(text, /读取暂停 4.*调度延迟 3.*两者同时出现 2.*未见明显本机信号 2.*观测不足 1/);
   assert.match(text, /暂停读取 850 毫秒.*调度延迟 392 毫秒.*95.1%.*主缺页 7 次.*采样时有扫描/);
   assert.match(text, /等待行情处理 3 页.*累计 900 毫秒/);
+  assert.match(text, /等待心跳回复 2 次.*累计 1,?250 毫秒/);
   assert.doesNotMatch(text,/暂停读取 123/);
 });

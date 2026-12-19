@@ -434,10 +434,16 @@ class MarketService:
             # ordinary UTF-8 JSON directly from bytes and retain the original
             # decoder for encodings and values it accepts more broadly.
             try:
-                return _EVENTS_JSON.decode(response.content)
+                return self._decode_event_page(response.content)
             except (msgspec.DecodeError, UnicodeDecodeError):
                 pass
         return response.json()
+
+    def _decode_event_page(self, raw):
+        return _EVENTS_JSON.decode(raw)
+
+    async def _scan_page(self, **params):
+        return await self.discovery_page(**params)
 
     async def discovery_page(self, **params):
         """Retry only this idempotent public page; never replay private requests."""
@@ -530,6 +536,9 @@ class MarketService:
         # Only the shared TEST service may defer discovery.
         return 0.0
 
+    async def _yield_to_heartbeat(self, budget):
+        return 0.0
+
     async def scan(self):
         if self.closed:
             return
@@ -566,6 +575,7 @@ class MarketService:
         after_cursor = None
         cursors = set()
         yield_budget = 90.0
+        heartbeat_budget = 90.0
         try:
             try:
                 await self.categories_refresh()
@@ -573,7 +583,11 @@ class MarketService:
             except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
                 self.scan_status["categoryError"] = type(exc).__name__
             while not self.closed:
-                if getattr(r.store, "generation", None) != generation:
+                # Separate reserve for a delayed heartbeat. A noisy socket may
+                # already have used up every ordinary between-page wait.
+                if heartbeat_budget > 0 and self.sockets:
+                    heartbeat_budget -= await self._yield_to_heartbeat(heartbeat_budget)
+                if self.closed or getattr(r.store, "generation", None) != generation:
                     return
                 if not self.storage_available:
                     self.scan_status["storageDeferred"] = True
@@ -588,7 +602,7 @@ class MarketService:
                 }
                 if after_cursor:
                     params["after_cursor"] = after_cursor
-                payload = await self.discovery_page(**params)
+                payload = await self._scan_page(**params)
                 if self.closed or getattr(r.store, "generation", None) != generation:
                     return
                 if not isinstance(payload, dict):
@@ -642,6 +656,12 @@ class MarketService:
                 # The loop rechecks close, generation and storage before fetching.
                 if yield_budget > 0 and self.sockets:
                     yield_budget -= await self._yield_to_quotes(yield_budget)
+            # Keep aggregate counts, release potentially hundreds of thousands
+            # of identifiers before building any publication lists.
+            del checked_markets, seen, cursors
+            if heartbeat_budget > 0 and self.sockets and not self.closed:
+                # No await inside the catalog publication itself.
+                await self._yield_to_heartbeat(heartbeat_budget)
             if self.closed or getattr(r.store, "generation", None) != generation:
                 return
             if not self.storage_available:
@@ -664,7 +684,10 @@ class MarketService:
             for tid in self.unsupported_ticks:
                 tokens.pop(tid, None)
             merged = [replace(t, open=False) for tid, t in r.tokens.items() if tid not in tokens]
-            r.add_tokens(merged + list(tokens.values()), [t["id"] for t in self.categories])
+            merged.extend(tokens.values())
+            del tokens
+            r.add_tokens(merged, [t["id"] for t in self.categories])
+            del merged
             self.scan_status["discoveryCounts"] = dict(counters)
             self.scan_status["lastScanAt"] = datetime.now(timezone.utc).isoformat()
             status.update(
@@ -1732,9 +1755,10 @@ class PublicMarketHub(MarketService):
                     for tid, t in service.runtime.tokens.items()
                     if tid not in tokens
                 ]
-                service.runtime.add_tokens(
-                    closed + list(tokens.values()), [t["id"] for t in self.categories]
-                )
+                closed.extend(tokens.values())
+                del tokens
+                service.runtime.add_tokens(closed, [t["id"] for t in self.categories])
+                del closed
                 service.runtime.store.put("categories", service.categories)
                 service.capture_control(refresh=True)
                 service.runtime.drain()

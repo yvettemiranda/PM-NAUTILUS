@@ -37,7 +37,7 @@ def target_price(price: int, tick: int, config: Preferences) -> int:
     return min(990_000, ceil_div(raw, tick) * tick)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True, weakref_slot=True)
 class Fees:
     enabled: bool
     rate: int = 0
@@ -117,7 +117,7 @@ def valid_asset_id(value):
     )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True, weakref_slot=True)
 class Token:
     token_id: str
     event_id: str

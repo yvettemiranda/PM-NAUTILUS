@@ -102,6 +102,7 @@ class MarketConnection(ClientConnection):
     on_disconnect = None
     keepalive_observation = None
     discovery_status = None
+    _pending_ping = None
 
     def read_paused(self):
         """A closing or unsupported transport cannot establish backpressure."""
@@ -120,8 +121,20 @@ class MarketConnection(ClientConnection):
         waiter = await super().ping(data)
         if data is None and self.ping_timeout is not None:
             self.keepalive_observation = None
+            self._pending_ping = (asyncio.get_running_loop().time(), waiter)
             _PingPressure(self, waiter)
         return waiter
+
+    def heartbeat_blocked(self):
+        """Discovery may yield while an older protocol ping is stuck behind input."""
+        if self._pending_ping is None:
+            return False
+        started, waiter = self._pending_ping
+        return (
+            not waiter.done()
+            and asyncio.get_running_loop().time() - started >= 0.5
+            and self.read_paused() is True
+        )
 
     def _revoke(self):
         callback, self.on_disconnect = self.on_disconnect, None

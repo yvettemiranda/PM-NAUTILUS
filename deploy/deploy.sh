@@ -21,7 +21,7 @@ set -Eeuo pipefail
 
 APP_DIR=${PM_APP_DIR:-/opt/pm-nautilus}
 BACKUP_ROOT=${PM_BACKUP_ROOT:-/var/lib/pm-nautilus-deploy}
-KEEP_BACKUPS=${PM_KEEP_BACKUPS:-5}
+SCRIPT_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 HEALTH_TIMEOUT=${PM_HEALTH_TIMEOUT:-240}
 MARKET_TIMEOUT=${PM_MARKET_TIMEOUT:-300}
 COMPOSE_FILES=${PM_COMPOSE_FILES:-compose.yaml}
@@ -61,6 +61,7 @@ done
 [ -n "$TARGET" ] || usage 1
 [[ "$TARGET" =~ ^[0-9a-f]{40}$ ]] || die "请使用完整的 40 位小写提交 SHA（git rev-parse <版本>）"
 [ "$(id -u)" -eq 0 ] || die "请用 sudo 运行：sudo deploy/deploy.sh $TARGET"
+[ "${PM_KEEP_BACKUPS:-2}" = 2 ] || die "完整部署备份固定保留最近两份，请移除旧的 PM_KEEP_BACKUPS 参数"
 for tool in docker git curl python3 flock; do
     command -v "$tool" >/dev/null 2>&1 || die "缺少命令: $tool"
 done
@@ -95,6 +96,19 @@ case ",${ALLOWED:-localhost,127.0.0.1}," in
 esac
 BASE="http://127.0.0.1:$PORT"
 CURRENT=$(env_value PM_GIT_REVISION)
+[[ "$CURRENT" =~ ^[0-9a-f]{40}$ ]] || die "无法确认当前运行版本"
+
+# Compare the container, tag and immutable image ID. Git HEAD can be ahead
+# of the running app after a tools-only update or an interrupted build.
+running_image() {
+    local cid actual expected
+    cid=$(compose ps -q app) || return 1
+    [[ "$cid" =~ ^[0-9a-f]{12,64}$ ]] || return 1
+    actual=$(docker container inspect --format '{{.Image}} {{.Config.Image}}' "$cid") || return 1
+    expected=$(docker image inspect --format '{{.Id}}' "pm-nautilus:$1") || return 1
+    [[ "$expected" =~ ^sha256:[0-9a-f]{64}$ ]] && [ "$actual" = "$expected pm-nautilus:$1" ] || return 1
+    printf '%s\n' "$expected"
+}
 
 # The password reaches curl through stdin, never through argv (visible in ps).
 curl_auth() {
@@ -110,15 +124,16 @@ health() { curl -sS --max-time 10 -H "Host: $HOST" "$BASE/api/health"; }
 # A restart locks the wallet: refuse while LIVE runs or a wallet is unlocked.
 # Called at preflight and again immediately before the stop, after the build.
 require_safe_to_stop() {
-    local state live mode wallet
+    local state live mode wallet revision
     state=$(health) || die "当前服务没有响应 $BASE/api/health；请先手动核对"
-    read -r live mode wallet < <(printf '%s' "$state" |
-        json "print(d['liveExecutionEnabled'], d['activeExecutionMode'], d.get('liveWalletStatus'))")
+    read -r live mode wallet revision < <(printf '%s' "$state" |
+        json "print(d['liveExecutionEnabled'], d['activeExecutionMode'], d.get('liveWalletStatus'), d.get('revision'))")
+    [ "$revision" = "$CURRENT" ] || die "当前服务与 .env 版本不一致"
     [ "$live" = "False" ] || die "LIVE 已启用。重启后钱包会锁定，须由你在网页处理；本脚本不在 LIVE 期间部署"
-    [ "$mode" = "TEST" ] || die "当前运行模式为 $mode（不是 TEST）；请先在网页核对后再部署"
+    [ "$mode" = "TEST" ] || die "当前运行模式为 ${mode}（不是 TEST）；请先在网页核对后再部署"
     case "$wallet" in
         UNCONFIGURED | LOCKED) ;;
-        *) die "LIVE 钱包当前状态为 $wallet（已解锁或异常）。重启会锁定钱包，请先在网页锁定或处理后再部署" ;;
+        *) die "LIVE 钱包当前状态为 ${wallet}（已解锁或异常）。重启会锁定钱包，请先在网页锁定或处理后再部署" ;;
     esac
 }
 
@@ -214,7 +229,8 @@ printf '%s\n' "$PREVIEW" | sed 's/^/    /'
 info "当前运行中的账户: $(printf '%s\n' "$PREVIEW" | awk '$2 == "RUNNING" {print $1}' | xargs)"
 
 if [ "$ASSUME_YES" -ne 1 ]; then
-    printf '\n继续部署 %s 吗？服务会停机约 1–2 分钟。输入 yes 确认: ' "$TARGET"
+    info "验收成功后只保留最近两份完整部署备份及当前和上一版项目镜像，清理可识别的旧构建缓存。"
+    printf '\n继续部署 %s 吗？服务会短暂停机，行情恢复可能需要几分钟。输入 yes 确认: ' "$TARGET"
     read -r answer || answer=""
     [ "$answer" = "yes" ] || die "已取消，未做任何改动"
 fi
@@ -237,8 +253,8 @@ if [ -z "$UNVERIFIED" ]; then
 fi
 if [ -n "$UNVERIFIED" ]; then
     [ "$ALLOW_UNVERIFIED" -eq 1 ] ||
-        die "$TARGET $UNVERIFIED。等 CI 通过后再部署；确需部署请加 --allow-unverified"
-    info "注意：$TARGET $UNVERIFIED（已用 --allow-unverified 确认）"
+        die "$TARGET ${UNVERIFIED}。等 CI 通过后再部署；确需部署请加 --allow-unverified"
+    info "注意：$TARGET ${UNVERIFIED}（已用 --allow-unverified 确认）"
 fi
 # New releases declare the public TEST account count. The legacy multi-account
 # version has no marker; recognize its explicit layout when rolling back.
@@ -259,6 +275,11 @@ if [ "$TARGET_ACCOUNT_COUNT" -eq 1 ]; then
     esac
 fi
 require_retireable_accounts "$PREVIEW"
+# Save the reviewed helpers before checkout, including on rollback to an
+# older release with a different retention policy or no helpers at all.
+TOOLS=$(mktemp -d)
+trap 'rm -rf -- "$TOOLS"' EXIT
+cp -- "$SCRIPT_ROOT"/scripts/{deploy_retention,deploy_cache,storage_maintenance}.py "$TOOLS/"
 PREVIOUS_HEAD=$("${GIT[@]}" rev-parse HEAD)
 "${GIT[@]}" checkout -q --detach "$TARGET"
 [ "$("${GIT[@]}" rev-parse HEAD)" = "$TARGET" ] || die "检出后的版本不是 $TARGET"
@@ -278,9 +299,11 @@ RUNNING=$(printf '%s\n' "$BEFORE" | awk '$2 == "RUNNING" {print $1}' | xargs)
 info "部署后将恢复运行的账户: ${RUNNING:-无}"
 # Re-check as the last step before stopping: LIVE or a wallet may have
 # changed during the build or the account queries.
+PREVIOUS_IMAGE=$(running_image "$CURRENT") || die "当前容器与版本镜像不一致，已取消停机"
 require_safe_to_stop
-mkdir -p "$BACKUP"
-chmod 700 "$BACKUP_ROOT" "$BACKUP"
+mkdir -p "$BACKUP_ROOT"
+chmod 700 "$BACKUP_ROOT"
+mkdir -m 700 "$BACKUP" || die "部署备份目录已存在或无法创建，未停机"
 compose stop
 ROLLBACK_HINT="    服务已停止。数据目录未被改动，恢复旧版本:
       sudo git -C $APP_DIR checkout --detach $PREVIOUS_HEAD
@@ -328,12 +351,12 @@ fi
 sed -i "s/^PM_GIT_REVISION=.*/PM_GIT_REVISION=$TARGET/" .env
 chown --reference="$BACKUP/env.before" .env
 chmod --reference="$BACKUP/env.before" .env
-compose up -d
-ROLLBACK_HINT="    新版本已启动但核对未通过。回到旧版本（旧镜像仍在本机）:
+ROLLBACK_HINT="    新版本启动或核对未通过。回到旧版本（旧镜像仍在本机）:
       sudo sed -i 's/^PM_GIT_REVISION=.*/PM_GIT_REVISION=$CURRENT/' $APP_DIR/.env
       sudo git -C $APP_DIR checkout --detach $PREVIOUS_HEAD
       cd $APP_DIR && sudo docker compose ${compose_args[*]} up -d
-    新版本已运行过，账本可能已有新写入；不要直接用备份覆盖，先核对。备份: $BACKUP"
+    新版本可能已写入账本，请先核对，避免用备份直接覆盖。备份: $BACKUP"
+compose up -d
 
 log "7/9 等待健康检查（最长 ${HEALTH_TIMEOUT}s）"
 wait_for_revision "$TARGET" "$TARGET_ACCOUNT_COUNT"
@@ -362,30 +385,45 @@ if [ "$(printf '%s\n' "$AFTER" | awk -v n="$ACCOUNT_COUNT" '$1 <= n {print $1, $
     die "账户运行状态与停机前不一致（新版本已运行，未回滚），请在页面核对"
 fi
 info "TEST 运行状态已恢复，当前账户数 $TARGET_ACCOUNT_COUNT"
+MARKET_READY=1
 deadline=$((SECONDS + MARKET_TIMEOUT))
 until health | json "
 sys.exit(0 if all(v['status'] == 'ok' for v in d['marketData'].values()) else 1)" 2>/dev/null; do
     if [ "$SECONDS" -ge "$deadline" ]; then
+        MARKET_READY=0
         info "注意：行情在 ${MARKET_TIMEOUT}s 内尚未全部就绪，请稍后查看健康接口"
         break
     fi
     sleep 5
 done
-health | json "
+FINAL_HEALTH=$(health)
+printf '%s' "$FINAL_HEALTH" | json "
 for k, v in d['marketData'].items():
     print('   ', k, v['status'], '行情组', f\"{v['readyGroupCount']}/{v['groupCount']}\", '盘口', f\"{v['readyBookCount']}/{v['tokenCount']}\")"
 
 trap - ERR
-# Keep the newest verified deploy backups only. Incomplete directories from a
-# failed run are never counted or deleted here; they are left for inspection.
-mapfile -t old < <(find "$BACKUP_ROOT" -mindepth 2 -maxdepth 2 -name .complete -printf '%h\n' |
-    grep -E '/20[^/]*$' | sort -r | tail -n +"$((KEEP_BACKUPS + 1))")
-for dir in "${old[@]}"; do
-    rm -rf -- "$dir"
-    info "已清理旧部署备份 $dir"
-done
+# A timeout is a degraded deployment. Preserve recovery material even if
+# the market recovers during the last health request.
+if [ "$MARKET_READY" = 1 ] && [ -z "$UNVERIFIED" ] &&
+    printf '%s' "$FINAL_HEALTH" | json "
+market = d['marketData']
+ok = (d['revision'] == '$TARGET' and d['status'] == 'ok' and
+      d['activeExecutionMode'] == 'TEST' and d['liveExecutionEnabled'] is False and
+      d['testAccountCount'] == d['availableTestAccountCount'] == $TARGET_ACCOUNT_COUNT and
+      d['backgroundErrors'] == {} and not d.get('accountErrors') and
+      not d.get('testExecutionSuspended') and not d.get('modeSwitchInProgress') and
+      'TEST' in market and all(v['status'] == 'ok' and
+          v['readyGroupCount'] == v['groupCount'] and v['readyBookCount'] == v['tokenCount']
+          for v in market.values()))
+sys.exit(0 if ok else 1)" &&
+    TARGET_IMAGE=$(running_image "$TARGET"); then
+    python3 -EsB "$TOOLS/deploy_retention.py" "$BACKUP" "$TARGET" "$TARGET_IMAGE" "$CURRENT" "$PREVIOUS_IMAGE" ||
+        info "警告：部署已成功，自动清理未完成。请核对保留项和磁盘空间。"
+else
+    info "警告：未通过全部验收，跳过自动清理，保留备份和镜像。"
+fi
 
 log "完成：$CURRENT -> $TARGET"
 info "备份: $BACKUP"
-info "回滚旧版本: sudo deploy/deploy.sh $CURRENT（会再做一次备份）"
+info "回滚旧版本: sudo deploy/deploy.sh ${CURRENT}（会再做一次备份）"
 info "注意：旧版本不一定能读取新版本写过的账本，回滚前先看版本说明。"

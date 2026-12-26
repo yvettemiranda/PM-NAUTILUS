@@ -7,7 +7,7 @@
 | 更换主机或恢复数据 | [换服务器迁移](#换服务器迁移) |
 | 连接真实钱包 | [首次启用 LIVE](START_FRESH_LIVE.md) |
 
-以下命令使用默认目录 `/opt/pm-nautilus`、基础 `compose.yaml` 和本机端口 8765。自定义部署要沿用实际的 Compose 文件、项目名、目录和端口。仅更新说明文档无需重建镜像。
+以下命令使用默认目录 `/opt/pm-nautilus`、基础 `compose.yaml` 和本机端口 8765。自定义部署要沿用实际的 Compose 文件、项目名、目录和端口。仅更新文档、测试或宿主机部署工具时，无需重建业务镜像。可以只同步已验证的 Git 提交，保持 `.env` 中的 `PM_GIT_REVISION` 和现有容器一致。
 
 ## 日常升级
 
@@ -18,10 +18,14 @@
 ```sh
 cd /opt/pm-nautilus
 sudo git -c safe.directory=/opt/pm-nautilus fetch -q origin
-sudo env PM_KEEP_BACKUPS=2147483646 deploy/deploy.sh 'REPLACE_WITH_VERIFIED_FULL_SHA'
+sudo deploy/deploy.sh 'REPLACE_WITH_VERIFIED_FULL_SHA'
 ```
 
-**脚本默认只保留最近 5 份带 `.complete` 标记的部署备份。** 示例通过 `PM_KEEP_BACKUPS` 保留全部现有备份。升级或回滚时可按需设置保留数量，空间不足时先转存或扩容。
+**每次成功升级或回滚后，保留最近两份完整部署备份、当前镜像和切换前实际运行的镜像。** 无需额外参数。旧命令如设置了值不为 `2` 的 `PM_KEEP_BACKUPS`，预检会停止。请使用上面的命令。直接运行 Compose 会绕过部署验收和保留规则。
+
+- 先生成新的完整备份。验收前可能暂时有三份，需预留空间。只轮换目录名、完成标记、运行目录、账户记录和版本配置均符合部署格式的备份。未完成的目录、软链接、手工归档和异地副本不计入。
+- 以容器的实际镜像 ID、完整版本标签和健康接口核对前后两版。仅移除本项目多余且无容器引用的单标签版本镜像。遇到归属不清、混用标签或镜像变化时保留相关内容。只按精确编号回收可识别的旧构建缓存，不做全机清理。
+- 停机或恢复失败、跳过版本验证、后台异常或行情未完全就绪时保留恢复材料。查看部署日志中的清理告警。下次验收成功会重新计算保留范围。
 
 脚本在旧服务运行时构建镜像，停机前再次确认模式和钱包状态，停机后复制数据和配置。新服务启动后先检查模拟账户是否为 `PAUSED`。只有停机前为 `RUNNING` 才恢复其运行。脚本不会启用 LIVE。
 
@@ -37,19 +41,21 @@ curl -fsS -H 'Host: localhost' http://127.0.0.1:8765/api/health
 
 ### 旧多账户版本迁移
 
-已使用单一 TEST 账户的部署可跳过本节。旧 TEST 2–10 须已暂停，且没有待处理订单、持仓、未结算或待恢复事项。保留全部旧账本。旧脚本不支持账户数变化时，可直接取已验证目标提交中的部署脚本。以下命令使用 `--yes`，执行前确认目标、备份空间和运行状态。
+已使用单一 TEST 账户的部署可跳过本节。旧 TEST 2–10 须已暂停，且没有待处理订单、持仓、未结算或待恢复事项。保留全部旧账本。旧脚本不支持账户数变化或自动清理时，可直接取已验证目标提交中的整套部署工具。回滚到旧版后再升级时也可用此方法。以下命令使用 `--yes`，执行前确认目标、备份空间和运行状态。
 
 ```sh
-sudo env PM_KEEP_BACKUPS=2147483646 bash -s -- 'REPLACE_WITH_VERIFIED_FULL_SHA' <<'SCRIPT'
+sudo bash -s -- 'REPLACE_WITH_VERIFIED_FULL_SHA' <<'SCRIPT'
 set -euo pipefail
 cd /opt/pm-nautilus
 [[ "$1" =~ ^[0-9a-f]{40}$ ]]
 git -c safe.directory=/opt/pm-nautilus fetch -q origin
 git -c safe.directory=/opt/pm-nautilus merge-base --is-ancestor "$1" origin/main
-deploy_script=$(mktemp /tmp/pm-nautilus-deploy.XXXXXX)
-trap 'rm -f -- "$deploy_script"' EXIT
-git -c safe.directory=/opt/pm-nautilus show "$1:deploy/deploy.sh" >"$deploy_script"
-bash "$deploy_script" "$1" --yes
+tools=$(mktemp -d)
+trap 'rm -rf -- "$tools"' EXIT
+git -c safe.directory=/opt/pm-nautilus archive "$1" deploy/deploy.sh \
+    scripts/deploy_retention.py scripts/deploy_cache.py scripts/storage_maintenance.py |
+    tar -x -C "$tools"
+bash "$tools/deploy/deploy.sh" "$1" --yes
 SCRIPT
 ```
 

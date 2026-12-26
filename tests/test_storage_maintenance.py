@@ -347,3 +347,17 @@ def test_docker_timeout_does_not_expose_subprocess_text(monkeypatch):
     docker = maintenance.Docker(time.monotonic() + 45)
     with pytest.raises(maintenance.MaintenanceError, match="^docker_unavailable_or_timeout$"):
         docker.inventory()
+
+
+def test_managed_deployment_owns_image_rotation_even_under_pressure(workspace, monkeypatch):
+    _, _, env = workspace
+    (env.parent / "scripts").mkdir()
+    (env.parent / "scripts/deploy_retention.py").touch()
+    archives = [archive(workspace, i) for i in range(3)]
+    monkeypatch.setattr(maintenance, "disk_usage", lambda _: disk(used=94))
+    images = Images()
+    report = run(workspace, apply=True, docker=images)
+    assert report["image_retention"] == "deploy"
+    assert report["eligible_images"] is None and images.removed == []
+    assert not archives[0].exists() and all(path.exists() for path in archives[1:])
+    assert report["operator_action_required"]

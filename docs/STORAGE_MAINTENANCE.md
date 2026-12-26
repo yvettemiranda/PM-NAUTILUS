@@ -27,11 +27,12 @@
 | --- | --- |
 | Docker 日志 | Compose 配置单文件 10 MiB，最多 3 份。重建容器后生效。 |
 | 已登记的临时文件 | 主机定时任务每 15 分钟检查一次，随机延迟最多 60 秒。只处理专属目录中已登记的到期文件，保留最新两份和固定文件。 |
-| 项目镜像 | 使用率达到 80% 或可用空间不超过 6 GiB 时，仅回收至少 14 天、无容器引用且未固定的项目镜像。保留当前镜像和最新两份回滚镜像。 |
+| 部署备份与镜像 | 每次通过部署验收后，保留最近两份完整部署备份和实际运行过的前后两个版本镜像。独立的定时任务不再按创建日期删除镜像。 |
+| Docker 构建缓存 | 仅在本机默认 Docker 环境中按项目构建步骤和缓存编号核验。保留最近两代完整构建、共享、在用、近期复用和归属不明的缓存。 |
 
-主机维护单次最多处理 2 项，时间预算 45 秒。使用率达到 90% 或可用空间不超过 2 GiB 时记录严重告警。使用率降至不超过 70%，且可用空间至少 8 GiB 后解除压力状态。
+主机定时任务单次最多处理 2 项，时间预算 45 秒。使用率达到 80% 或可用空间不超过 6 GiB 时记录容量压力。使用率达到 90% 或可用空间不超过 2 GiB 时记录严重告警。使用率降至不超过 70%，且可用空间至少 8 GiB 后解除压力状态。
 
-主机清理范围不含钱包、密钥、账本及 SQLite 日志、订单和收益历史、待结算权利、旧账户、部署备份及 Docker 数据卷。部署脚本有独立的[备份保留设置](DEPLOY.md#日常升级)。
+主机定时任务的清理范围不含钱包、密钥、账本及 SQLite 日志、订单和收益历史、待结算权利、旧账户、部署备份及 Docker 数据卷。部署脚本有独立的[备份保留设置](DEPLOY.md#日常升级)。
 
 ## 安装与维护
 
@@ -45,7 +46,7 @@ install -m 0644 deploy/pm-nautilus-storage.service.example /etc/systemd/system/p
 install -m 0644 deploy/pm-nautilus-storage.timer.example /etc/systemd/system/pm-nautilus-storage.timer
 ```
 
-在实际 service 的 ExecStart 加上所需的 `--protect-revision FULL_SHA`，固定每个仍需使用的回滚镜像。先确认镜像存在，缺失会拒绝镜像清理。保留 service 的资源和权限限制。先检查试运行输出，确认回收范围。
+已安装旧版定时任务的主机也需更新 `/usr/local/libexec/pm-nautilus-storage.py`。新版检测到项目的 `scripts/deploy_retention.py` 后，将镜像清理交由部署脚本，继续检查容量和处理已登记的到期文件。状态中的 `image_retention` 应为 `deploy`。旧项目缺少部署清理工具时，才使用原有磁盘压力回收规则和 `--protect-revision` 选项。若需另存其他版本，请在升级前单独归档。保留 service 的资源和权限限制，先检查试运行输出。
 
 ```sh
 python3 /usr/local/libexec/pm-nautilus-storage.py run

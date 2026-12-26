@@ -10,7 +10,7 @@ UMask=0077
 StateDirectory=pm-nautilus-maintenance
 StateDirectoryMode=0700
 # Install the reviewed standalone script here; do not execute a changing checkout.
-# Add --protect-revision FULL_SHA for any additional image used by a rollback plan.
+# Image rotation belongs to deploy.sh. Only legacy installations use --protect-revision.
 ExecStart=/usr/bin/python3 /usr/local/libexec/pm-nautilus-storage.py run --apply
 TimeoutStartSec=60
 Nice=15

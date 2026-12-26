@@ -2,8 +2,8 @@
 
 Only explicitly registered disposable archives inside this tool's private artifact
 directory may expire. Existing deployment/rollback backups are never discovered.
-Under pressure, unused old project images may be removed without Docker's force
-flag; the current image, pinned revisions and two newest rollback images survive.
+For managed deployments, image retention belongs to the verified deploy step.
+Legacy installations may reclaim old unused images under pressure.
 Run without --apply to inspect the proposed changes. Status is always private.
 """
 
@@ -422,7 +422,12 @@ def maintain(
                 report["errors"].append(
                     exc.args[0] if isinstance(exc, MaintenanceError) else "artifact_io_error"
                 )
-        if level != "normal" and removed < max_removals:
+        # Only the deployer knows which image actually served before a switch.
+        # Independent pruning by creation time can destroy that image during
+        # a rollback or a failed build. Keep the legacy fallback on old hosts.
+        managed = (Path(env_path).parent / "scripts" / "deploy_retention.py").is_file()
+        report["image_retention"] = "deploy" if managed else "legacy"
+        if not managed and level != "normal" and removed < max_removals:
             docker = docker or Docker(deadline)
             candidates = image_candidates(docker, env_path, pinned, now)
             report["eligible_images"] = len(candidates)

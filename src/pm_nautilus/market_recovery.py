@@ -21,6 +21,9 @@ class SnapshotRequests:
         self._cooldown = {}
         self._batch_deadline = -inf
 
+    def __contains__(self, tid):
+        return tid in self._requests
+
     def add(self, ids, now):
         if now >= self._batch_deadline:
             self._batch_deadline = now + self.BATCH_SECONDS

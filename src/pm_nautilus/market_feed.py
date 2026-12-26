@@ -103,14 +103,32 @@ class MarketFeed:
         book = runtime.books[tid]
         if floor:
             self._set_cursor(book, floor)
-        cursor, retired = book._feed_cursor, book._feed_retired_epochs
-        runtime.disconnect([tid])  # invalidates all account copies before any evaluation
-        book._feed_cursor, book._feed_retired_epochs = cursor, retired
-        book._feed_resync = True
-        book._feed_recovery_at = max(book.timestamp, ts)
-        # A recovery can finish and a second gap open inside a single frame.
-        # A completed write for the first gap must never authorize the second.
-        book._feed_pending_request = object()
+        self.begin_resync(runtime, [tid], ts)
+
+    @staticmethod
+    def begin_resync(runtime, ids, ts=0):
+        """Invalidate all copies together, retaining this socket's sequence floors."""
+        cursors = {
+            tid: (runtime.books[tid]._feed_cursor, runtime.books[tid]._feed_retired_epochs)
+            for tid in ids
+        }
+        runtime.disconnect(ids)
+        for tid, (cursor, retired) in cursors.items():
+            book = runtime.books[tid]
+            book._feed_cursor, book._feed_retired_epochs = cursor, retired
+            book._feed_resync = True
+            book._feed_recovery_at = max(book.timestamp, ts)
+            # A recovery can finish and a second gap open inside a single frame.
+            # A completed write for the first gap must never authorize the second.
+            book._feed_pending_request = object()
+
+    @staticmethod
+    def pending_requests(runtime, ids):
+        return {
+            tid: request
+            for tid in ids
+            if (request := runtime.books[tid]._feed_pending_request) is not None
+        }
 
     @staticmethod
     def resync_sent(runtime, ids):
@@ -129,22 +147,22 @@ class MarketFeed:
                 return {tid}
             return None
         previous = book._feed_cursor
-        if cursor is None:
-            # An unsolicited cache entry cannot replace a sequenced stream.
-            # Only a new subscription can establish a legacy baseline again.
-            if (book.ready and previous) or (
+        if cursor is None or previous is None:
+            # Without two cursors, only a post-subscription book that meets
+            # the observed time floor can prove freshness during recovery.
+            stale = (
                 book._feed_resync
                 and (book._feed_pending_request is not None or ts < book._feed_recovery_at)
-            ):
-                self.counts["staleBooks"] += 1
-                return None
-        elif (
-            cursor[0] in book._feed_retired_epochs
-            or (previous and previous[0] == cursor[0] and cursor[1] < previous[1])
+            ) or (book.ready and (previous is not None or ts < book.timestamp))
+        else:
             # An equal sequence can fill a missing baseline, but it cannot
             # prove that an older snapshot supersedes an already healthy book.
-            or (book.ready and cursor == previous and ts < book.timestamp)
-        ):
+            stale = (
+                cursor[0] in book._feed_retired_epochs
+                or (previous[0] == cursor[0] and cursor[1] < previous[1])
+                or (book.ready and cursor == previous and ts < book.timestamp)
+            )
+        if stale:
             self.counts["staleBooks"] += 1
             return None
         if cursor:

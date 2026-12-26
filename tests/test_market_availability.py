@@ -256,7 +256,8 @@ def test_shared_quarantine_is_per_consumer_and_reopen_requires_fresh_snapshot(tm
         assert not first.books["1"].ready
         assert second.books["1"].timestamp == 20_000_000
         a._availability_fresh_requested_at["1"] = asyncio.get_running_loop().time() - 31
-        await hub.recover_consumer_baselines(group, ws)
+        sent = await hub.recover_consumer_baselines(group, ws)
+        assert set(sent) == {"1"}
         assert ws.sent[-2:] == [
             {"operation": "unsubscribe", "assets_ids": ["1"]},
             {"operation": "subscribe", "assets_ids": ["1"]},
@@ -271,6 +272,11 @@ def test_shared_quarantine_is_per_consumer_and_reopen_requires_fresh_snapshot(tm
         assert not hub.runtime.books["1"].ready  # Retain known timestamp floor after reset.
         await hub.recover_consumer_baselines(group, ws)
         assert len(ws.sent) == 3  # The next escalation also has a 30 s budget.
+        # This test calls the handler directly. Advance the stream's write
+        # boundary explicitly, after rejecting a new-looking queued snapshot.
+        hub.message(book("1", token.condition_id, 21), {"1", "3"})
+        assert not first.books["1"].ready and not second.books["1"].ready
+        hub.feed.resync_sent(hub.runtime, sent)
         hub.message(book("1", token.condition_id, 21), {"1", "3"})
         assert first.books["1"].ready and second.books["1"].ready
         assert first.books["1"].timestamp == 21_000_000

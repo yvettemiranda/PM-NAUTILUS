@@ -109,8 +109,10 @@ def test_fresh_baseline_and_periodic_recovery_use_one_retry_clock(tmp_path, monk
                 for service in services:
                     if "1" in service._availability_fresh_requested_at:
                         service._availability_fresh_requested_at["1"] -= 31
-                await hub.recover_consumer_baselines(group, ws)
-                await hub._request_snapshots(ws, group, requests, periodic=True)
+                sent = await hub.recover_consumer_baselines(group, ws)
+                repeated = await hub._request_snapshots(ws, group, requests, periodic=True)
+                if sent or repeated:
+                    hub.feed.resync_sent(hub.runtime, sent or repeated)
                 assert [json.loads(x)["operation"] for x in ws.sent] == [
                     "unsubscribe",
                     "subscribe",
@@ -119,6 +121,7 @@ def test_fresh_baseline_and_periodic_recovery_use_one_retry_clock(tmp_path, monk
             # A real sequence gap on the shared source has its own shorter
             # clock, even when a consumer has a pending baseline request.
             hub.message(public_book(token, timestamp=1001), {"1"})
+            assert all(r.books["1"].ready for r in runtimes)
             request_baseline(services[0])
             hub.runtime.books["1"].ready = False
             hub.runtime.books["1"]._feed_resync = True

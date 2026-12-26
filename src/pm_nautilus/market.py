@@ -1200,6 +1200,7 @@ class MarketService:
             tid in getattr(service, "_availability_fresh_pending", ())
             and now - requested_at >= FRESH_BASELINE_RECOVERY_SECONDS
             and tid in members
+            and not getattr(self.runtime.books.get(tid), "_feed_resync", False)
             for service in self.baseline_recovery_services()
             if not getattr(service, "closed", False)
             for tid, requested_at in getattr(
@@ -1237,6 +1238,9 @@ class MarketService:
                         and tid in service._availability_fresh_pending
                         and tid in ids
                         and now - requested_at >= FRESH_BASELINE_RECOVERY_SECONDS
+                        # A gap already owns the retry and its high-water mark.
+                        # Recheck under the lock in case another task intervened.
+                        and not self.runtime.books[tid]._feed_resync
                     )
             if not due:
                 return
@@ -1246,7 +1250,8 @@ class MarketService:
                     self._availability_timestamp_floor.get(tid, 0),
                     self.runtime.books[tid].timestamp,
                 )
-            self.runtime.disconnect(due)
+            self.feed.begin_resync(self.runtime, due)
+            pending = self.feed.pending_requests(self.runtime, due)
             for service, subscribed in subscriptions.items():
                 ids = due & subscribed
                 for tid in ids:
@@ -1274,6 +1279,7 @@ class MarketService:
             if entry is not None:
                 entry["snapshotRetries"] = entry.get("snapshotRetries", 0) + 1
                 self.stream_state(group, "AWAITING_BOOKS", entry.get("error"))
+            return pending
 
     def socket_error(self, group, key, exc):
         self.remember_error(key, exc)
@@ -1304,7 +1310,7 @@ class MarketService:
                             if (
                                 at is not None
                                 and now - at < FRESH_BASELINE_RECOVERY_SECONDS
-                                and not self.runtime.books[tid]._feed_resync
+                                and tid not in requests
                             ):
                                 missing.discard(tid)
             ids, gaps, retries = requests.collect(
@@ -1315,11 +1321,7 @@ class MarketService:
             # Bound time holding the hub-wide lock. On a blocked send the
             # socket owner invalidates this group and reopens the connection.
             requested = set(ids)
-            pending = {
-                tid: request
-                for tid in requested
-                if (request := self.runtime.books[tid]._feed_pending_request) is not None
-            }
+            pending = self.feed.pending_requests(self.runtime, requested)
             await SubscriptionUpdate(requested, requested).send(ws, SUBSCRIPTION_SEND_TIMEOUT)
             if gaps:
                 self.feed.counts["resyncRequests"] += gaps

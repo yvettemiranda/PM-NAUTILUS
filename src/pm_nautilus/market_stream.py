@@ -207,6 +207,10 @@ class MarketStream:
         books = owner.runtime.books
         return bool(members) and all(tid in books and books[tid].ready for tid in members)
 
+    def _record_resubscription(self, sent):
+        barrier = self.ws.incoming_messages if isinstance(self.ws, MarketConnection) else 0
+        self._sent_baselines.append((barrier, sent))
+
     async def maintain(self):
         now = self.clock()
         if now >= self.next_ping:
@@ -225,8 +229,7 @@ class MarketStream:
                 return
             sent = await self.owner._request_snapshots(self.ws, self.group, self.requests, periodic)
             if sent:
-                barrier = self.ws.incoming_messages if isinstance(self.ws, MarketConnection) else 0
-                self._sent_baselines.append((barrier, sent))
+                self._record_resubscription(sent)
             if periodic:
                 self.next_recovery = self.clock() + self.recovery
 
@@ -242,7 +245,9 @@ class MarketStream:
     async def run(self):
         owner, group, ws = self.owner, self.group, self.ws
         while not owner.closed:
-            await owner.recover_consumer_baselines(group, ws)
+            sent = await owner.recover_consumer_baselines(group, ws)
+            if sent:
+                self._record_resubscription(sent)
             owner.refresh_stream_readiness(group)
             await self.maintain()
             # A send cannot have produced this frame's suffix or another

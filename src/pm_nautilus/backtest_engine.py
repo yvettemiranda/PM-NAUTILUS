@@ -181,20 +181,19 @@ class Replay:
         self.end = end
         self.initial_capital = runtime.store.get("initial_capital")
         self.starting_cash = runtime.cash()
-        self.starting_positions = sum(
-            cycle["quantity"] > 0 for cycle in runtime.business["cycles"].values()
-        )
+        self.starting_positions = self._open_positions()
         self.baseline_realized = runtime.business["realized"]
         self.checkpoint = checkpoint
         self.fill_after_seq = runtime.store.db.execute(
             "SELECT coalesce(max(seq), 0) FROM native_events"
         ).fetchone()[0]
         self.redemption = RedemptionService(runtime, None)
-        self.claims_to_progress = {
+        self.credited = {
             condition
             for condition, claim in runtime.business["claims"].items()
-            if claim["state"] in {"IDENTIFIED", "CONFIRMED"}
+            if claim["state"] == "CREDITED"
         }
+        self.unmatched_credits = 0
         self.resolved = {
             condition: claim["payouts"] for condition, claim in runtime.business["claims"].items()
         }
@@ -217,6 +216,15 @@ class Replay:
         self.unsupported_ticks = set()
         self.gap_since_sample = False
         self.events = Counter()
+
+    def _open_positions(self):
+        # As on the TEST dashboard, pending redemption is a separate asset.
+        settled = set(self.runtime.business["settled"])
+        return sum(
+            cycle["quantity"] > 0
+            and self.runtime.tokens[cycle["token_id"]].condition_id not in settled
+            for cycle in self.runtime.business["cycles"].values()
+        )
 
     def _set_time(self, at):
         self.clock.set_time(at * NS_PER_MS)
@@ -396,11 +404,47 @@ class Replay:
             self.redemption.identify(token, payout)
         claim = runtime.business["claims"].get(condition)
         if claim is not None:
-            # Identify and confirm at the recorded observation; the existing
-            # TEST scheme only credits cash on the next maintenance pass.
+            # A public result confirms the receivable, never its cash availability.
             self.redemption._save_claim(claim, dict(claim, state="CONFIRMED"))
-            self.claims_to_progress.add(condition)
         runtime.drain()
+
+    def _credit(self, row, at):
+        """Use the observed availability time and the simulated account's own rights."""
+        runtime = self.runtime
+        condition = _string(row["conditionId"], "conditionId")
+        tid = _string(row["tokenId"], "tokenId")
+        token = runtime.tokens.get(tid)
+        if condition not in self.resolved:
+            raise ValueError("结算到账前缺少确认结果")
+        if condition in self.credited:
+            raise ValueError("同一市场重复结算到账")
+        if (
+            token is None
+            or tid not in self.resolved[condition]
+            or token.condition_id != condition
+            or token.protocol_version != row.get("protocolVersion")
+        ):
+            raise ValueError("结算到账的合约、市场或协议不匹配")
+        if row.keys() - {"type", "atMs", "conditionId", "tokenId", "protocolVersion"}:
+            raise ValueError("结算到账只接受时间和身份字段，金额由回测持仓计算")
+        self.credited.add(condition)
+        claim = runtime.business["claims"].get(condition)
+        if claim is None or claim["token_id"] != tid:
+            # Parameter variations may own a different outcome or have no position.
+            self.unmatched_credits += 1
+            return
+        if claim["state"] not in {"IDENTIFIED", "CONFIRMED"}:
+            raise ValueError("当前权利不能结算到账")
+        # At a control boundary the strategy pass precedes the account credit.
+        # Equal-time market rows otherwise retain input order. Never inject a
+        # second strategy pass just because cash has arrived.
+        if self.started and at == self.next_tick:
+            self._control_tick()
+        if claim["state"] == "IDENTIFIED":
+            self.redemption._save_claim(claim, dict(claim, state="CONFIRMED"))
+        runtime.settlement_fill(claim)
+        if runtime.business["claims"][condition]["state"] != "CREDITED":
+            raise ValueError("结算到账未完成，无法继续回测")
 
     def event(self, row, at):
         kind = row["type"]
@@ -441,6 +485,8 @@ class Replay:
             self._tick_size(row)
         elif kind == "settlement":
             self._settle(row)
+        elif kind == "settlement_credit":
+            self._credit(row, at)
         else:
             raise ValueError("不支持的回测事件类型")
         self.events[kind] += 1
@@ -456,6 +502,7 @@ class Replay:
             {
                 "atMs": at,
                 "cash": units(self.runtime.cash()),
+                "receivable": portfolio["pendingRedemption"],
                 "total": total,
                 "pnl": None if total is None else units(micros(total) - self.initial_capital),
                 "missingMarkCount": missing,
@@ -466,19 +513,18 @@ class Replay:
         )
         self.gap_since_sample = False
 
-    def _progress_claims(self):
-        for condition in sorted(self.claims_to_progress):
-            claim = self.runtime.business["claims"][condition]
-            if claim["state"] == "IDENTIFIED":
-                self.redemption._save_claim(claim, dict(claim, state="CONFIRMED"))
-            else:
-                self.runtime.settlement_fill(claim)
-            if self.runtime.business["claims"][condition]["state"] == "CREDITED":
-                self.claims_to_progress.remove(condition)
+    def _control_tick(self):
+        self.runtime.refresh_eligibility()
+        self.runtime.drain()
+        self.next_tick += CONTROL_MS
 
     def advance_before(self, at):
         """Run scheduled work strictly before the next observation timestamp."""
-        if not self.started and at >= self.start:
+        # Finish the initial millisecond before trading on warm-up data.
+        # A gap, close or replacement snapshot at the boundary takes effect
+        # before the first candidate pass. With no warm-up books the original
+        # in-file order applies even at the starting millisecond.
+        if not self.started and (at > self.start or (at == self.start and not self.book_ids)):
             self._start()
         if not self.started:
             return
@@ -490,10 +536,7 @@ class Replay:
                     # order state to evaluate. Preserve the next control phase.
                     self.next_tick += CONTROL_MS * (-(-(at - boundary) // CONTROL_MS))
                 else:
-                    self.runtime.refresh_eligibility()
-                    self.runtime.drain()
-                    self._progress_claims()
-                    self.next_tick += CONTROL_MS
+                    self._control_tick()
             if boundary == self.next_sample:
                 self._sample(boundary)
                 self.next_sample += self.sample_every
@@ -552,8 +595,20 @@ class Replay:
         ending = self.equity[-1]
         unpriced = sum(p["total"] is None for p in self.equity)
         missing = len(set(self.runtime.tokens) - self.book_ids - self.finalized_tokens)
+        pending = sum(
+            claim["state"] in {"IDENTIFIED", "CONFIRMED"}
+            for claim in self.runtime.business["claims"].values()
+        )
+        notes = list(self.notes)
+        if pending:
+            notes.append(
+                f"期末有 {pending} 笔结算在所选时段内未见到账，计入应收，不计入可用现金或已实现盈亏。"
+            )
+        if self.unmatched_credits:
+            notes.append(f"{self.unmatched_credits} 条到账记录没有对应的模拟持仓，未增加现金。")
         incomplete = (
-            self.gap_count
+            pending
+            or self.gap_count
             or self.waiting_snapshot - self.finalized_tokens
             or unpriced
             or missing
@@ -573,7 +628,9 @@ class Replay:
             "preferences": self.runtime.preferences.model_dump(mode="json"),
             "coverage": {
                 "status": status,
-                "notes": self.notes,
+                "notes": notes,
+                "settlementCreditPolicy": "observed_only",
+                "unmatchedCreditCount": self.unmatched_credits,
                 "marketCount": len(self.market_ids),
                 "tokenCount": len(self.runtime.tokens),
                 "bookTokenCount": len(self.book_ids),
@@ -604,9 +661,9 @@ class Replay:
                 "endingCash": ending["cash"],
                 "endingEquity": ending["total"],
                 "endingPnl": ending["pnl"],
-                "openPositionCount": sum(
-                    cycle["quantity"] > 0 for cycle in self.runtime.business["cycles"].values()
-                ),
+                "openPositionCount": self._open_positions(),
+                "pendingSettlementCount": pending,
+                "endingReceivable": ending["receivable"],
             },
         }
 

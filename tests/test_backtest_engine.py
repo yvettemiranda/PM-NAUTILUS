@@ -1,3 +1,4 @@
+import asyncio
 import gzip
 import hashlib
 import json
@@ -9,6 +10,7 @@ from nautilus_trader.common.component import TestClock as ReplayClock
 from pm_nautilus.backtest_cli import main as run_cli
 from pm_nautilus.backtest_engine import NS_PER_MS, run_backtest
 from pm_nautilus.config import Preferences
+from pm_nautilus.redemption import RedemptionService
 from pm_nautilus.rules import Fees, Token
 from pm_nautilus.test_runtime import create_runtime
 
@@ -82,6 +84,16 @@ def settlement(elapsed):
     }
 
 
+def credit(elapsed, version="v1"):
+    return {
+        "type": "settlement_credit",
+        "atMs": START + elapsed,
+        "conditionId": "condition",
+        "protocolVersion": version,
+        "tokenId": "1",
+    }
+
+
 def replay(*rows, **kwargs):
     request = dict(preferences={}, starting_cash="1") | kwargs
     return run_backtest(map(json.dumps, rows), **request)
@@ -131,13 +143,18 @@ def test_gap_marks_unpriced_points_and_requires_new_snapshot():
     assert result["fills"][-1]["side"] == "SELL"
 
 
-def test_settlement_is_observed_at_time_and_only_then_credits_after_control_tick():
+def test_settlement_credits_at_observed_time_even_between_control_ticks():
     result = replay(
-        header(), market(), book("1"), book("2", bid=970_000, ask=980_000), settlement(60_001)
+        header(),
+        market(),
+        book("1"),
+        book("2", bid=970_000, ask=980_000),
+        settlement(60_001),
+        credit(66_007),
     )
     assert result["coverage"]["status"] == "scoped"
     assert result["fills"][-1]["kind"] == "SETTLEMENT"
-    assert result["fills"][-1]["atMs"] == START + 65_000
+    assert result["fills"][-1]["atMs"] == START + 66_007
     assert result["fills"][-1]["quantity"] == "50"
     assert result["summary"]["endingCash"] == "50"
     assert result["equity"][1]["cash"] == "0"
@@ -263,3 +280,125 @@ def test_gzip_replay_limits_read_size_before_decoding(tmp_path, monkeypatch):
         with pytest.raises(ValueError, match="单行回测数据超长"):
             run_backtest(raw, preferences={}, starting_cash="1")
         assert raw.tell() == 129
+
+
+def resolved_market():
+    return (header(), market(), book("1"), book("2", bid=970_000, ask=980_000), settlement(1_000))
+
+
+def test_public_result_never_releases_cash_by_itself():
+    r = replay(*resolved_market())
+    assert (
+        r["coverage"]["status"] == "partial"
+        and r["coverage"]["settlementCreditPolicy"] == "observed_only"
+    )
+    assert all(f["kind"] != "SETTLEMENT" for f in r["fills"])
+    assert all(e["cash"] == "0" for e in r["equity"])
+    assert r["equity"][-1]["receivable"] == "50"
+    assert r["summary"]["endingCash"] == r["summary"]["realizedPnl"] == "0"
+    assert r["summary"]["endingEquity"] == r["summary"]["endingReceivable"] == "50"
+    assert r["summary"]["openPositionCount"] == 0 and r["summary"]["pendingSettlementCount"] == 1
+    assert replay(*resolved_market(), credit(60_001), end_ms=START + 60_000) == replay(
+        *resolved_market(), end_ms=START + 60_000
+    )
+
+
+@pytest.mark.parametrize(
+    "fault", ["duplicate", "foreign", "before", "unknown", "protocol", "amount", "missing_version"]
+)
+def test_invalid_credit_is_rejected(fault):
+    rows = list(resolved_market())
+    event = credit(2_000)
+    if fault == "duplicate":
+        rows.append(event)
+    elif fault == "foreign":
+        event["tokenId"] = "999"
+    elif fault == "before":
+        rows.pop()
+    elif fault == "unknown":
+        event["conditionId"] = "other"
+    elif fault == "protocol":
+        event["protocolVersion"] = "v2"
+    elif fault == "amount":
+        event["amount"] = "9000"
+    else:
+        del event["protocolVersion"]
+    with pytest.raises(ValueError, match="到账"):
+        replay(*rows, event)
+
+
+def test_snapshot_receipt_is_exactly_once_and_never_spent_from_the_other_outcome():
+    rows = resolved_market()
+    other = replay(*rows, credit(1_000) | {"tokenId": "2"})
+    assert other["coverage"]["unmatchedCreditCount"] == 1
+    assert other["summary"]["endingCash"] == "0"
+    assert other["summary"]["endingReceivable"] == "50"
+    at_end = replay(*rows, credit(180_000))
+    assert at_end["summary"]["endingCash"] == "50"
+    assert at_end["summary"]["endingReceivable"] == "0"
+    zero = replay(
+        *rows[:-1], settlement(1000) | {"payouts": {"1": 0, "2": 1_000_000}}, credit(1_000)
+    )
+    assert zero["summary"]["pendingSettlementCount"] == 0
+    assert zero["summary"]["endingCash"] == "0" and zero["summary"]["realizedPnl"] == "-1"
+
+
+@pytest.mark.parametrize("passes", [0, 1, 2], ids=["identified", "confirmed", "credited"])
+def test_checkpoint_pending_credit_requires_observation_and_does_not_modify_source(
+    tmp_path, passes
+):
+    ledger = tmp_path / "account.sqlite"
+    clock = ReplayClock()
+    clock.set_time((START - 500) * NS_PER_MS)
+    runtime = create_runtime(ledger, clock=clock)
+    try:
+        runtime.update_preferences({}, capital="1")
+        pair = tokens()
+        runtime.add_tokens(pair)
+        runtime.start()
+        runtime.book("1", [(15_000, 100_000_000)], [(20_000, 50_000_000)])
+        runtime.book("2", [(970_000, 100_000_000)], [(980_000, 50_000_000)])
+        redemption = RedemptionService(runtime, None)
+        redemption.identify(pair[0], {"1": 1_000_000, "2": 0})
+        for _ in range(passes):
+            asyncio.run(redemption.advance(runtime.business["claims"]["condition"]))
+    finally:
+        runtime.close()
+    before = ledger.read_bytes()
+    kwargs = dict(checkpoint=ledger, checkpoint_at_ms=START, workspace=tmp_path)
+    rows = header(), book("1", ask=100_000)
+    r = replay(*rows, **kwargs)
+    assert r["summary"]["endingCash"] == ("50" if passes == 2 else "0")
+    assert r["summary"]["fillCount"] == 0
+    if passes < 2:
+        credited = replay(*rows, credit(7_000), **kwargs)
+        assert credited["summary"]["endingCash"] == "50"
+        assert [row["kind"] for row in credited["fills"]] == ["SETTLEMENT"]
+    else:
+        with pytest.raises(ValueError, match="重复"):
+            replay(*rows, credit(7_000), **kwargs)
+    assert ledger.read_bytes() == before
+
+
+@pytest.mark.parametrize("first_event", ["gap", "repriced", "closed"])
+def test_warmup_book_cannot_trade_before_boundary_correction(first_event):
+    first = {
+        "gap": {"type": "gap", "atMs": START, "tokenIds": ["1"]},
+        "repriced": book("1", START, ask=80_000),
+        "closed": settlement(0),
+    }[first_event]
+    later = book("1", START + 2000, ask=80_000) if first_event != "closed" else credit(5000)
+    rows = [
+        header(START - 10_000),
+        market(START - 10_000),
+        book("1", START - 5000),
+        book("2", START - 5000, bid=970_000, ask=980_000),
+        first,
+        later,
+    ]
+    if first_event == "closed":
+        with pytest.raises(ValueError, match="没有可重建"):
+            replay(*rows, start_ms=START)
+    else:
+        r = replay(*rows, start_ms=START)
+        assert r["fills"] == [] and r["summary"]["endingCash"] == "1"

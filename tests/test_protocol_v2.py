@@ -24,7 +24,7 @@ from pm_nautilus.rules import Fees, plan_buy
 from pm_nautilus.service_freshness import freshness_view
 from pm_nautilus.store import Store
 from pm_nautilus.strategy import Runtime
-from test_backtest_engine import START, book, header, replay, tokens
+from test_backtest_engine import START, book, credit, header, replay, tokens
 from test_market import category_response, event
 from test_runtime import setup
 
@@ -291,6 +291,10 @@ def test_replay_keeps_protocol_bound_fractional_settlement(version):
         "payouts": {"1": 640_000, "2": 360_000},
     }
     feed = [header(), metadata, book("1"), book("2", bid=970_000, ask=980_000)]
-    assert replay(*feed, payout)["summary"]["endingCash"] == "32"
+    pending = replay(*feed, payout)["summary"]
+    assert pending["endingCash"] == "0" and pending["endingReceivable"] == "32"
+    assert replay(*feed, payout, credit(65_000, version))["summary"]["endingCash"] == "32"
+    with pytest.raises(ValueError, match="到账"):
+        replay(*feed, payout, credit(65_000, "v1" if version == "v2" else "v2"))
     with pytest.raises(ValueError):
         replay(*feed, payout | {"protocolVersion": "v1" if version == "v2" else "v2"})

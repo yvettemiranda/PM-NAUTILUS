@@ -118,3 +118,38 @@ def test_equity_comparison_never_values_gaps_or_interpolates():
     assert matched["replaySamplesWithoutNearbyObservation"] == 1
     assert matched["meanAbsoluteTotalDelta"] == "1"
     assert matched["maxObservedMatchSkewMs"] == 3_000
+
+
+def test_only_matching_confirmed_receipts_are_exported_for_replay(tmp_path):
+    import asyncio
+    import json
+    import sqlite3
+
+    from test_backtest_credit_timing import END as window_end, credit, reference, simulate, offer
+
+    path = tmp_path / "end.sqlite"
+    asyncio.run(reference(path, False))
+    before = path.read_bytes()
+    observed = export_observed(path, START, window_end)
+    assert observed["settlementCredits"] == [credit(5_000)]
+    assert observed["unverifiedSettlementCount"] == 0
+    assert export_observed(path, START, START + 4_999)["settlementCredits"] == []
+    result = simulate(*observed["settlementCredits"], offer("5", 6_000))
+    report = compare(result, observed, tolerance_ms=0)
+    assert report["exactMatches"] == len(observed["fills"]) == 4
+    assert report["fullFillLists"]
+    assert path.read_bytes() == before
+    db = sqlite3.connect(path)
+    try:
+        row = db.execute("SELECT payload FROM business_parts WHERE collection='claims'").fetchone()
+        old = json.loads(row[0])
+        old.pop("credited_event")
+        db.execute(
+            "UPDATE business_parts SET payload=? WHERE collection='claims'", (json.dumps(old),)
+        )
+        db.commit()
+    finally:
+        db.close()
+    summary = export_observed(path, START, window_end)
+    assert summary["settlementCredits"] == [] and summary["unverifiedSettlementCount"] == 1
+    assert summary["fills"] == observed["fills"]

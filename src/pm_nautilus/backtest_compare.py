@@ -12,6 +12,7 @@ from pathlib import Path
 
 from .backtest_engine import NS_PER_MS, MAX_TIME_MS, checked_backup
 from .config import SCALE, SAFE_INTEGER, micros, units
+from .store import Store
 
 COMPARISON_SCHEMA = "pm-nautilus-test-fills-v1"
 MAX_DETAILS = 100
@@ -44,6 +45,9 @@ def export_observed(path, start_ms, end_ms):
         else:
             equity = []
         fills = []
+        credits = []
+        unmatched = 0
+        receipts = None
         rows = db.execute(
             """SELECT payload FROM native_events
                WHERE kind='OrderFilled' AND
@@ -61,6 +65,40 @@ def export_observed(path, start_ms, end_ms):
             ).fetchone()
             if not intent:
                 raise ValueError("测试成交缺少原始持久订单意图")
+            if facts["pm_kind"] == "SETTLEMENT":
+                if receipts is None:
+                    receipts = {}
+                    for condition, claim in Store.read_business(db)["claims"].items():
+                        key = claim.get("credited_event")
+                        if not key or claim["state"] != "CREDITED":
+                            continue
+                        if key in receipts:
+                            raise ValueError("同一到账凭据关联多个结算市场")
+                        if claim.get("condition_id") == condition:
+                            receipts[key] = claim
+                claim = receipts.get(event.get("trade_id"))
+                # Older compact summaries may not retain a verifiable receipt.
+                # Preserve their original fills without inventing a credit time.
+                if (
+                    claim is None
+                    or claim.get("token_id") != intent[0]
+                    or claim.get("generation") != generation
+                    or claim.get("amount") != facts["pm_amount"]
+                    or claim.get("rights", {}).get(intent[0]) != facts["pm_net"]
+                    or claim.get("protocol_version", "v1") not in ("v1", "v2")
+                    or event["order_side"] != "SELL"
+                ):
+                    unmatched += 1
+                else:
+                    credits.append(
+                        {
+                            "type": "settlement_credit",
+                            "atMs": event["ts_event"] // NS_PER_MS,
+                            "conditionId": claim["condition_id"],
+                            "tokenId": intent[0],
+                            "protocolVersion": claim.get("protocol_version", "v1"),
+                        }
+                    )
             fills.append(
                 {
                     "atMs": event["ts_event"] // NS_PER_MS,
@@ -79,6 +117,8 @@ def export_observed(path, start_ms, end_ms):
         "startMs": start_ms,
         "endMs": end_ms,
         "fills": fills,
+        "settlementCredits": credits,
+        "unverifiedSettlementCount": unmatched,
         "equity": equity,
         "summary": {"fillCount": len(fills), "fillsTruncated": False},
     }

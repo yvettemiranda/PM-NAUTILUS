@@ -440,6 +440,8 @@ function showResult(value, id, sourceId) {
     ["期末盈亏", amount(summary.endingPnl)],
     ["已实现盈亏", amount(summary.realizedPnl)],
     ["期末现金", amount(summary.endingCash)],
+    ["期末应收", amount(summary.endingReceivable)],
+    ["待到账结算", `${count(summary.pendingSettlementCount)} 笔`],
     ["模拟成交", `${count(summary.fillCount)} 笔`],
     ["期末开放持仓", `${count(summary.openPositionCount)} 笔`],
   ]) {
@@ -535,7 +537,7 @@ function drawChart(value, prior) {
 function showSample(points = result?.value.equity ?? []) {
   const item = points[Number($("backtest-sample").value)];
   $("backtest-sample-value").textContent = item
-    ? `${dateText(item.atMs)} · 盈亏 ${amount(item.pnl)} · 净值 ${amount(item.total)} · 现金 ${amount(item.cash)}` : "";
+    ? `${dateText(item.atMs)} · 盈亏 ${amount(item.pnl)} · 净值 ${amount(item.total)} · 现金 ${amount(item.cash)} · 应收 ${amount(item.receivable)}` : "";
 }
 
 $("backtest-sample").addEventListener("input", () => showSample());

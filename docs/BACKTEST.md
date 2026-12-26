@@ -12,6 +12,21 @@
 
 从第一条缺失的行情起标注断流，恢复时提供新盘口快照。在收到快照前，受影响的盘口不能用于模拟成交。仅有价格走势、历史盈亏或账户成交明细时，无法推断当时的完整深度。
 
+## 结算结果与资金到账
+
+确认结果只确定应收金额。回测默认严格按输入的到账事件释放资金。缺少到账时间时不再假设下一个五秒周期可以用钱。期末应收计入净值，单独显示，未到账前不会计入现金或已实现盈亏。对应的结算权利与开放持仓分开统计。未见到账的权益即使兑付为零也标注为待到账，整体覆盖标为部分。
+
+下例中，第一行确认结果，第二行表示该合约在 6.5 秒后实际到账。历史文件中应使用与该市场、方向和协议一致的标识，按观测时间将两行分别插入行情流。
+
+```json
+{"type":"settlement","atMs":1790000001000,"conditionId":"condition","protocolVersion":"v1","payouts":{"1":1000000,"2":0}}
+{"type":"settlement_credit","atMs":1790000007500,"conditionId":"condition","tokenId":"1","protocolVersion":"v1"}
+```
+
+到账行只提供时刻和身份信息，金额由当次模拟账户的持仓、兑付比例计算。无对应持仓的到账不会增加余额。到账早于结果、重复到账、未知合约、协议不匹配、传入到账金额等都会报错。分批参数比较时，使用相同的到账凭据。没有凭据的旧行情包仍可用，结果中会列出未到账笔数和应收金额。
+
+普通事件同毫秒按文件顺序处理。到账恰逢五秒维护时点时，先完成该轮策略检查，再入账，到账动作本身不触发额外买入。预热阶段已取得盘口时，回测起点这一毫秒内的断流、关闭和新报价先更新完，再开始交易。截止后才有的到账不改变截止时的结果。
+
 ## 准备真实历史盘口
 
 转换器读取本地 [Pendulum Flow v3.1 盘口档案](https://archive.pendulumflow.com/v3.1/) 的分类 Parquet 和同一 UTC 小时、同一分类的 provenance Parquet。按需下载并对照发布清单核验两份文件的 SHA-256，遵守档案许可和下载限制。
@@ -41,7 +56,7 @@
 }
 ```
 
-按栏目回测时，在 `officialTags` 填入当时的官方栏目 ID。每次结算在 `settlements` 中加入 `{"observedAt":"…","market":"gamma-resolved-market.json"}`。尽量纳入回测起点前的盘口快照，缺少初始快照时程序会跳过增量更新。转换后的行情包标记为部分覆盖。
+按栏目回测时，在 `officialTags` 填入当时的官方栏目 ID。每次结算在 `settlements` 中加入 `{"observedAt":"…","market":"gamma-resolved-market.json"}`。有本账户的到账记录时，在同一项中同时增加 `creditedAt`（带时区时间）与 `tokenId`（字符串）。转换器按到账时间独立生成事件，包含跨小时的到账。同毫秒没有明确顺序时先处理该时刻的行情，再到账。尽量纳入回测起点前的盘口快照，缺少初始快照时程序会跳过增量更新。转换后的行情包标记为部分覆盖。
 
 ```sh
 uv run --frozen python -m pm_nautilus.backtest_archive /path/to/manifest.json /path/to/market.ndjson
@@ -62,11 +77,12 @@ uv run --frozen python -m pm_nautilus.backtest_cli /path/to/market.ndjson /path/
 
 1. 若起点已有持仓，本地回测增加 `--checkpoint /path/to/start-copy.sqlite --checkpoint-at <起点时间>`。副本采集时刻须与 `--start` 相同，不能含在途订单或起点后的订单事件和收益采样。`--preferences` 与 `--cash` 使用副本中的原参数和初始本金，程序从副本读取当时的可用资金和持仓。
 2. 使用覆盖整个窗口的期末副本导出实际成交与净值。下列时间参数以 Unix 毫秒计。
-3. 核对每笔交易的合约、方向、动作、时间、价格、数量和费用，同时检查净值采样及未配对的交易。
+3. 对照导出的 `settlementCredits` 列出能与账本同代结算凭据核对的到账事件。按照每条的 `atMs` 归入对应行情时刻。缺少可验证凭据的结算计入 `unverifiedSettlementCount`，不能推定到账。
+4. 核对每笔交易的合约、方向、动作、时间、价格、数量和费用，同时检查净值采样及未配对的交易。
 
 ```sh
 uv run --frozen python -m pm_nautilus.backtest_compare export /path/to/end-copy.sqlite \
   --start-ms 1794546600000 --end-ms 1794547500000 > observed.json
 uv run --frozen python -m pm_nautilus.backtest_compare compare run.json observed.json \
-  --tolerance-ms 5000 > comparison.json
+  --tolerance-ms 0 > comparison.json
 ```

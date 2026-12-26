@@ -97,3 +97,46 @@ def test_legacy_upload_reports_unsupported_format_and_discards_temporary_file(tm
         assert response.status_code == 400
         assert "不支持旧版 TEST" in response.json()["detail"]
         assert not list((tmp_path / "backtest" / "datasets").iterdir())
+
+
+@pytest.mark.parametrize("with_credit", [False, True])
+def test_worker_and_cli_separate_receivables_from_cash(tmp_path, with_credit):
+    from pm_nautilus.backtest_cli import main
+    from test_backtest_engine import credit, resolved_market
+
+    rows = list(resolved_market())
+    if with_credit:
+        rows.append(credit(61_000))
+    raw = "\n".join(map(json.dumps, rows)).encode()
+    source = tmp_path / "history.ndjson.gz"
+    config = tmp_path / "preferences.json"
+    output = tmp_path / "output.json"
+    source.write_bytes(gzip.compress(raw))
+    config.write_text(Preferences().model_dump_json())
+    main([str(source), str(output), "--preferences", str(config), "--cash", "1"])
+    local = json.loads(output.read_text())
+    with TestClient(
+        create_app(tmp_path / "web", public_data=False), base_url="http://localhost"
+    ) as c:
+        headers = {"x-pm-csrf": c.get("/api/backtest/datasets").headers["x-pm-csrf"]}
+        info = c.put("/api/backtest/datasets", content=raw, headers=headers).json()["dataset"]
+        job = c.post(
+            "/api/backtest/jobs",
+            headers=headers,
+            json=dict(
+                sourceId=info["id"],
+                startMs=info["startMs"],
+                endMs=info["endMs"],
+                initialCash="1",
+                preferences=Preferences().model_dump(mode="json"),
+            ),
+        ).json()["id"]
+        for _ in range(200):
+            state = c.get(f"/api/backtest/jobs/{job}").json()
+            if state["status"] != "running":
+                break
+            time.sleep(0.05)
+        assert state["status"] == "completed", state
+        assert state["result"] == local
+        assert local["summary"]["endingCash"] == ("50" if with_credit else "0")
+        assert local["summary"]["endingReceivable"] == ("0" if with_credit else "50")

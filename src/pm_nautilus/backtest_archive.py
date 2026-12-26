@@ -7,6 +7,7 @@ import tempfile
 from collections import defaultdict
 from dataclasses import asdict, replace
 from datetime import datetime
+from heapq import heappop, heappush
 from pathlib import Path
 
 from .config import SCALE, micros
@@ -120,7 +121,7 @@ def wire_event(raw, tokens_by_condition, observed, venue, mirror):
     pair = tokens_by_condition[identity]
     if kind == "market_resolved":
         # The venue resolution announcement makes this market non-tradable.
-        # Only a separately timed, identity-checked official confirmation credits cash.
+        # This is neither official payout confirmation nor evidence of account credit.
         return {
             "type": "market",
             "atMs": observed,
@@ -184,11 +185,26 @@ def facts(config, root, identities, first, last):
 
 def settlements(config, root, first, last):
     result = defaultdict(list)
+    credited = set()
     for entry in config.get("settlements", []):
         at = utc_ms(entry["observedAt"])
         if not first <= at <= last:
             raise ValueError("结算观测时间超出行情包范围")
-        result[at].append(json.loads((root / entry["market"]).read_text(encoding="utf-8")))
+        raw = json.loads((root / entry["market"]).read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("官方结算资料须为单个市场对象")
+        if ("creditedAt" in entry) != ("tokenId" in entry):
+            raise ValueError("结算到账须同时提供 creditedAt 和 tokenId")
+        credit_at = None
+        if "creditedAt" in entry:
+            credit_at = utc_ms(entry["creditedAt"])
+            if credit_at < at:
+                raise ValueError("到账时间不能早于结算观测时间")
+            identity = condition_id(raw.get("conditionId"))
+            if identity in credited:
+                raise ValueError("同一市场的结算到账记录重复")
+            credited.add(identity)
+        result[at].append((raw, credit_at, entry.get("tokenId")))
     return result
 
 
@@ -234,6 +250,7 @@ def records(config, root):
     fact_times = sorted(updates.keys() | payouts.keys() | manual_gaps)
     archive_events = 0
     closed = set()
+    credits = []
     for hour in range(first // HOUR_MS * HOUR_MS, last + 1, HOUR_MS):
         begin, end = max(first, hour), min(last + 1, hour + HOUR_MS)
         timeline = []
@@ -248,6 +265,10 @@ def records(config, root):
         if not file_set:
             timeline.append(((begin, -1, 0), None, "gap", False))
         for (at, _, _), venue, row, mirror in sorted(timeline, key=lambda item: item[0]):
+            # Receipts have no exchange sequence. Process all observations at a
+            # given millisecond before making that millisecond's credit available.
+            while credits and credits[0][0] < at:
+                yield heappop(credits)[2]
             if row == "facts":
                 grouped = defaultdict(list)
                 for t in updates.get(at, []):
@@ -262,12 +283,24 @@ def records(config, root):
                         "tokens": [asdict(t) for pair in grouped.values() for t in pair],
                         "officialTags": tags,
                     }
-                for raw in payouts.get(at, []):
+                for raw, credit_at, token_id in payouts.get(at, []):
                     condition = raw.get("conditionId")
                     pair = tokens_by_condition.get(condition_id(condition))
                     mapping = resolution(raw, pair[0], known_tokens=pair) if pair else None
                     if not mapping or set(mapping) != {t.token_id for t in pair}:
                         raise ValueError("官方结算不完整、身份不匹配或未确认")
+                    if credit_at is not None:
+                        if not isinstance(token_id, str) or token_id not in mapping:
+                            raise ValueError("到账合约与官方结算不匹配")
+                        if credit_at <= last:
+                            credit = {
+                                "type": "settlement_credit",
+                                "atMs": credit_at,
+                                "conditionId": condition,
+                                "tokenId": token_id,
+                                "protocolVersion": pair[0].protocol_version,
+                            }
+                            heappush(credits, (credit_at, condition, credit))
                     closed.add(condition_id(condition))
                     yield {
                         "type": "settlement",
@@ -287,6 +320,8 @@ def records(config, root):
                 yield wire_event(row, tokens_by_condition, at, venue, mirror)
     if not archive_events:
         raise ValueError("数据中没有任何已登记市场的有效盘口事件")
+    while credits:
+        yield heappop(credits)[2]
 
 
 def prepare(manifest, output):

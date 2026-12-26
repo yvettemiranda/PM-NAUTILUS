@@ -29,10 +29,12 @@ const number = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 6 });
 const money = new Intl.NumberFormat("zh-CN", {
   minimumFractionDigits: 2, maximumFractionDigits: 2,
 });
-const time = new Intl.DateTimeFormat("zh-CN", {
+const timeOptions = {
   timeZone: "UTC", year: "numeric", month: "2-digit", day: "2-digit",
   hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
-});
+};
+const time = new Intl.DateTimeFormat("zh-CN", timeOptions);
+const preciseTime = new Intl.DateTimeFormat("zh-CN", { ...timeOptions, fractionalSecondDigits: 3 });
 
 let csrf = "";
 let datasets = [];
@@ -65,8 +67,8 @@ function count(value) {
   return n === null ? "—" : number.format(n);
 }
 
-function dateText(ms) {
-  return Number.isFinite(ms) ? time.format(ms + SHANGHAI_OFFSET_MS) : "—";
+function dateText(ms, formatter = time) {
+  return Number.isFinite(ms) ? formatter.format(ms + SHANGHAI_OFFSET_MS) : "—";
 }
 
 function localDate(ms) {
@@ -135,7 +137,7 @@ function showDataset(resetDates) {
     }
   }
   $("backtest-source-scope").textContent = dataset
-    ? `${coverageText(dataset.coverage)} · ${dateText(dataset.startMs)} 至 ${dateText(dataset.endMs)}（北京时间）`
+    ? `${coverageText(dataset.coverage)} · ${dateText(dataset.startMs)} 至 ${dateText(dataset.endMs)}（北京时间） · 单次回测最长 366 天`
     : "导入行情后可选择回测区间。";
   syncControls();
 }
@@ -218,11 +220,11 @@ async function readTestDefaults() {
   syncControls();
   try {
     const value = await api("/defaults");
-    if (!value.preferences || numeric(value.initialCash) === null) throw new Error("服务器尚未提供 TEST 1 参数。");
+    if (!value.preferences || numeric(value.initialCash) === null) throw new Error("服务器未返回完整的策略参数和初始本金。");
     applyPreferences(value.preferences, value.initialCash);
-    setMessage(status, "已读取当前 TEST 1 参数，可在本页修改后回测。");
+    setMessage(status, "已载入 TEST 1 当前策略参数和初始本金。未复制账户余额、持仓或应收款。");
   } catch (error) {
-    setMessage(status, `读取 TEST 1 参数失败：${error.message} 可在这里手动设置。`, true);
+    setMessage(status, `读取 TEST 1 参数与本金失败：${error.message} 可在本页手动设置。`, true);
   } finally {
     copyBusy = false;
     syncControls();
@@ -251,7 +253,7 @@ async function uploadDataset(file, signal) {
     }
     signal.throwIfAborted();
     uploadController = null;
-    setMessage(datasetMessage, "正在检查并保存行情包…");
+    setMessage(datasetMessage, "正在检查文件头并保存行情包…");
     syncControls();
     return await api(`${path}/finish`, { method: "POST", timeout: 120000 });
   } catch (error) {
@@ -276,7 +278,7 @@ upload.addEventListener("submit", async (event) => {
     const value = await uploadDataset(file, controller.signal);
     upload.reset();
     await refreshDatasets(value.dataset?.id);
-    setMessage(datasetMessage, "导入完成。");
+    setMessage(datasetMessage, "行情包已保存。回测时会逐条检查读取的行情记录。");
   } catch (error) {
     if (controller.signal.aborted) setMessage(datasetMessage, "已取消导入。");
     else setMessage(datasetMessage, `导入失败：${error.message}`, true);
@@ -443,7 +445,7 @@ function showResult(value, id, sourceId) {
     ["期末应收", amount(summary.endingReceivable)],
     ["待到账结算", `${count(summary.pendingSettlementCount)} 笔`],
     ["模拟成交", `${count(summary.fillCount)} 笔`],
-    ["期末开放持仓", `${count(summary.openPositionCount)} 笔`],
+    ["期末未平仓", `${count(summary.openPositionCount)} 笔`],
   ]) {
     const measure = addElement(metrics, "div", "");
     addElement(measure, "dt", label);
@@ -454,8 +456,12 @@ function showResult(value, id, sourceId) {
     `${coverageText(cov)} · ${count(cov.marketCount)} 个市场 · ${count(cov.bookTokenCount)} 个结果有盘口 · ${count(cov.explicitGapCount)} 处已标记缺口 · ${count(cov.unpricedPointCount)} 个未估值采样点`;
   const notes = $("backtest-coverage-notes");
   notes.replaceChildren();
+  if (cov.firstBookAtMs > value.startMs) addElement(notes, "li", `首个有效盘口晚于回测起点，出现于 ${dateText(cov.firstBookAtMs, preciseTime)}（北京时间）。`);
   if (cov.missingBookTokenCount) addElement(notes, "li", `${count(cov.missingBookTokenCount)} 个结果缺少盘口快照。`);
+  if (cov.waitingSnapshotTokenCount) addElement(notes, "li", `回测结束时，${count(cov.waitingSnapshotTokenCount)} 个结果仍在等待新的盘口快照。`);
+  if (cov.ignoredSnapshotCount) addElement(notes, "li", `已忽略 ${count(cov.ignoredSnapshotCount)} 条无法使用的盘口快照。`);
   if (cov.ignoredDeltaCount) addElement(notes, "li", `${count(cov.ignoredDeltaCount)} 条盘口更新无法用于重建。`);
+  if (cov.unsupportedTickTokenCount) addElement(notes, "li", `${count(cov.unsupportedTickTokenCount)} 个结果曾使用回测不支持的价格步长。`);
   for (const note of cov.notes ?? []) addElement(notes, "li", note);
   const fills = Array.isArray(value.fills) ? value.fills : [];
   const rows = $("backtest-fill-rows");
@@ -465,7 +471,7 @@ function showResult(value, id, sourceId) {
     const price = numeric(item.price);
     const side = { BUY: "买", SELL: "卖" }[item.side] ?? item.side ?? "—";
     const market = item.question ?? item.marketId ?? item.eventId ?? "—";
-    addElement(row, "td", dateText(item.atMs));
+    addElement(row, "td", dateText(item.atMs, preciseTime));
     addElement(row, "td", [market, item.outcome, item.kind === "SETTLEMENT" ? "结算" : side].filter(Boolean).join(" · "));
     addElement(row, "td", price === null ? "—" : `${number.format(price * 100)}¢`);
     addElement(row, "td", count(item.quantity));

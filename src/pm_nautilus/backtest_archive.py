@@ -233,8 +233,8 @@ def records(config, root):
     metadata_markets = {condition_id(t.condition_id) for batch in updates.values() for t in batch}
     notes = [
         f"声明 {len(wanted)} 个条件；其中 {len(wanted - metadata_markets)} 个缺可用官方市场资料。",
-        "Pendulum Flow v3.1 录像；范围限清单所列条件，档案缺口与市场当时可见性须另行核验。",
-        "官方市场资料和结算只从清单声明的观测时刻开始生效；旧时点资料缺失会改变选市及收益。",
+        "Pendulum Flow v3.1 历史盘口档案仅覆盖清单内的市场。请另行核对档案缺口和当时可见的市场。",
+        "官方市场资料从记录的观测时刻生效。结算结果确认应收金额，到账记录决定资金何时可用。",
     ] + config.get("notes", [])
     yield {
         "type": "header",

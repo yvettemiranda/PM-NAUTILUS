@@ -16,7 +16,7 @@
 
       <section class="backtest-title">
         <h1>历史回测</h1>
-        <p>用历史盘口重新模拟策略。从空仓开始，每次使用独立资金和账本。</p>
+        <p>用历史盘口模拟策略。每次回测从空仓开始，使用独立的模拟资金和账本，不影响 TEST 或 LIVE 账户。</p>
       </section>
 
       <section class="backtest-card" aria-labelledby="backtest-source-title">
@@ -32,7 +32,7 @@
           <button id="backtest-import" class="button" type="submit" disabled>导入</button>
           <button id="backtest-abort-upload" class="button" type="button" hidden>取消导入</button>
         </form>
-        <p class="field-note">正式回测请先按文档转换历史盘口。首次体验可<a class="backtest-help-link" href="/backtest-sample.ndjson" download>下载合成样例行情包</a>再导入。</p>
+        <p class="field-note">请导入按文档准备的 NDJSON 文件或其 gzip 压缩包。也可<a class="backtest-help-link" href="/backtest-sample.ndjson" download>下载合成样例行情包</a>试跑和比较参数。样例使用虚构行情。</p>
         <p id="backtest-upload-limit" class="field-note"></p>
         <p id="backtest-data-message" class="field-note" role="status" aria-live="polite">正在读取数据集…</p>
       </section>
@@ -42,7 +42,7 @@
           <legend class="sr-only">回测设置</legend>
           <div class="section-heading">
             <h2>回测设置</h2>
-            <button id="backtest-copy-defaults" class="button" type="button">读取当前 TEST 1 参数</button>
+            <button id="backtest-copy-defaults" class="button" type="button" title="用 TEST 1 当前策略参数和初始本金覆盖本页参数与起始资金">载入 TEST 1 参数与本金</button>
           </div>
           <div class="backtest-fields">
             <div class="backtest-field">
@@ -57,7 +57,7 @@
             <label class="backtest-field"><span>结束时间（北京时间）</span><input id="backtest-end" type="datetime-local" step="0.001" required /></label>
           </div>
           <p id="backtest-source-scope" class="field-note"></p>
-          <p class="field-note">结算结果确认后先计入应收。只有行情包中提供了对应的到账时间，资金才能再次用于买入。</p>
+          <p class="field-note">结算确认后，应收款计入净值。回放到对应的到账记录时，资金才可用于买入。</p>
           <details class="backtest-preferences">
             <summary>策略参数</summary>
             <div class="backtest-fields">
@@ -89,7 +89,7 @@
               <label><input name="buyBestLevelOnly" type="checkbox" />仅买最低卖价一档</label>
               <label><input name="stopLossEnabled" type="checkbox" />启用主动止损</label>
             </fieldset>
-            <p class="field-note">对照 TEST 1 时，请选择当时没有持仓的起点，并核对历史参数。</p>
+            <p class="field-note">对照 TEST 1 时，请核对回测起点的可用现金和当时的策略参数。若起点已有持仓或待结算款项，请按文档在本地用账本副本回测。</p>
           </details>
         </fieldset>
         <div class="backtest-actions">
@@ -127,13 +127,13 @@
           <p id="backtest-fill-note" class="field-note"></p>
           <div class="backtest-table-wrap" tabindex="0" role="region" aria-label="模拟成交明细">
             <table class="backtest-table">
-              <thead><tr><th scope="col">时间</th><th scope="col">市场／方向</th><th scope="col">成交价</th><th scope="col">份额</th><th scope="col">手续费</th></tr></thead>
+              <thead><tr><th scope="col">北京时间</th><th scope="col">市场／方向</th><th scope="col">成交价</th><th scope="col">份额</th><th scope="col">手续费</th></tr></thead>
               <tbody id="backtest-fill-rows"></tbody>
             </table>
           </div>
         </details>
       </section>
     </main>
-    <script type="module" src="/backtest.js?v=2026122602"></script>
+    <script type="module" src="/backtest.js?v=2026122603"></script>
   </body>
 </html>

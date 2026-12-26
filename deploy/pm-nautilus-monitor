@@ -7,7 +7,7 @@ export PATH
 app_dir=/opt/pm-nautilus
 
 printf '%s\n' '=== PM-NAUTILUS READ-ONLY SNAPSHOT ==='
-printf '%s\n' 'monitor_version=4'
+printf '%s\n' 'monitor_version=5'
 printf 'checked_at='; date -Is
 printf 'host='; hostname
 printf 'uptime='; uptime -p
@@ -93,8 +93,12 @@ def get_json(path, authenticated=False, timeout=20):
         return json.load(response)
 
 cold_ids = set()
+account_count = 1
 try:
     health = get_json("/api/health")
+    reported = health.get("testAccountCount")
+    if type(reported) is int and 1 <= reported <= 10:
+        account_count = reported
     cold_ids = set(health.get("coldTestAccountIds") or [])
     print("health=" + json.dumps(health, ensure_ascii=False, sort_keys=True))
 except Exception as exc:
@@ -189,7 +193,8 @@ else:
 
 # Keep the legacy account-1 snapshot above stable. Additional accounts emit only
 # health and storage metadata, never wallet, position or transaction contents.
-for account_id in range(1, 11):
+# Archived databases aren't accessible through the single-account API.
+for account_id in range(1, account_count + 1):
     summary = {"accountId": account_id}
     try:
         data = get_json(

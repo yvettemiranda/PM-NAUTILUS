@@ -350,7 +350,7 @@ test('long account explanations and settlement details stay inside collapsed dis
   assert.ok(portfolio);
   assert.doesNotMatch(portfolio[1], /\bopen\b/);
   assert.match(portfolio[2], /id="valuation-detail"/);
-  assert.match(portfolio[2], /持仓按可成交买盘扣费估值/);
+  assert.match(portfolio[2], /按买盘深度扣除手续费后估值/);
   assert.match(html, /<details class="module-status"><summary id="module-status-label">/);
   assert.match(html, /<details class="redemption-details"><summary>结算与赎回<\/summary>/);
   assert.equal(element('#portfolio-details').open, false);
@@ -367,7 +367,9 @@ test('position summaries stay focused while strategy and financial details remai
   const summary = markup.match(/<summary class="position-summary">([\s\S]*?)<\/summary>/)[1];
   assert.match(summary, /SAMPLE MARKET/);
   assert.match(summary, /均价 2.00¢/);
-  assert.match(summary, /可卖价/);
+  assert.match(summary, /最高买价/);
+  assert.match(markup, /买盘覆盖份额及估值/);
+  assert.doesNotMatch(markup, /当前买盘可卖|可卖价/);
   assert.doesNotMatch(summary, /目标卖价|冻结预算|市场进度|浮盈亏/);
   assert.match(markup, /剩余成本 <strong>1.00U/);
   assert.match(markup, /浮盈亏 <strong data-tone="positive">\+0.50U/);

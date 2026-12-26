@@ -70,7 +70,7 @@
             <p id="wallet-rules-summary"></p>
             <button id="wallet-open-config" class="wallet-text-button" type="button">查看完整交易规则</button>
             <label class="wallet-rules-confirm"><input id="wallet-confirm-rules" type="checkbox" />我已查看并确认当前 LIVE 交易规则</label>
-            <button id="wallet-enable" class="button primary" type="button">启用实盘（先暂停）</button>
+            <button id="wallet-enable" class="button primary" type="button">启用实盘（暂停新买入）</button>
           </div>
         </div>
         <details id="wallet-transfer" class="wallet-transfer">
@@ -81,7 +81,7 @@
             <button id="wallet-backup" class="button secondary" type="submit">下载加密备份</button>
           </form>
           <form id="wallet-restore-form" class="wallet-form" autocomplete="off" hidden>
-            <p class="wallet-help">只在新服务器的空白 LIVE 账本恢复。恢复后还要解锁、检查并手动启用。</p>
+            <p class="wallet-help">仅可恢复到空白 LIVE 账本。恢复后须重新解锁、检查账户并手动启用。</p>
             <label class="wallet-field"><span>备份文件</span><input id="wallet-restore-file" type="file" accept=".pmnb,application/octet-stream" required /></label>
             <label class="wallet-field"><span>解锁密码</span><input id="wallet-restore-password" type="password" data-wallet-secret autocomplete="new-password" required /></label>
             <button id="wallet-restore" class="button secondary" type="submit">恢复加密备份</button>
@@ -325,7 +325,7 @@
                   </span>
                 </label>
               </div>
-              <p class="field-note">连续约 30 秒低于止损线时退出，仅对新周期生效。</p>
+              <p class="field-note">最高买价首次低于止损线后，至少间隔 30 秒再收到低于止损线的新报价，才会尝试卖出。期间若回到止损线或以上，重新计时。设置仅对新周期生效。</p>
               <button id="reset-test" class="button danger" type="button">重置TEST</button>
             </div>
           </div>
@@ -357,12 +357,12 @@
           <section id="portfolio" class="portfolio" aria-label="资金明细">
             <article><span>已实现</span><strong id="realized-pnl">—</strong></article>
             <article><span>未实现估算</span><strong id="unrealized-pnl">—</strong></article>
-            <article><span id="position-value-label">当前买盘可卖估值</span><strong id="position-value">—</strong></article>
+            <article><span id="position-value-label">持仓买盘估值</span><strong id="position-value">—</strong></article>
             <article id="known-position-value-item"><span>有报价持仓</span><strong id="known-position-value">—</strong></article>
             <article id="unpriced-position-cost-item" hidden><span>无报价持仓暂计成本</span><strong id="unpriced-position-cost">—</strong></article>
             <article><span>持仓数</span><strong id="portfolio-position-count">—</strong></article>
           </section>
-          <p id="cash-note" class="field-note"></p><p id="valuation-detail" class="field-note" hidden></p><p class="field-note">持仓按可成交买盘扣费估值；暂无报价时按成本暂计、浮盈亏暂记 0。历史采样与已实现盈亏保留。</p>
+          <p id="cash-note" class="field-note"></p><p id="valuation-detail" class="field-note" hidden></p><p class="field-note">按买盘深度扣除手续费后估值，实际卖出还受最小下单量和精度限制。盘口已就绪时，买盘未覆盖的份额按 0 估值。盘口未就绪时按剩余成本暂计，浮盈亏暂记 0。</p>
         </details>
       </section>
       </div>
@@ -403,7 +403,7 @@
           <div class="scan-title">
 
             <div class="heading-line">
-              <h2>扫描事件</h2>
+              <h2>市场筛选</h2>
               <span id="candidate-count" class="count">0个</span>
             </div>
             <span id="scan-refresh-state" class="scan-state" role="status" aria-live="polite">等待首次扫描</span>
@@ -440,6 +440,6 @@
 
       <p id="message" role="status" aria-live="polite"></p>
     </main>
-    <script type="module" src="/app.js?v=2026122602"></script>
+    <script type="module" src="/app.js?v=2026122603"></script>
   </body>
 </html>

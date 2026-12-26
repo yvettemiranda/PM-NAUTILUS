@@ -95,7 +95,7 @@ def test_legacy_upload_reports_unsupported_format_and_discards_temporary_file(tm
             content = json.dumps(header | {"captureScope": {}}).encode()
         response = c.put("/api/backtest/datasets", content=content, headers=headers)
         assert response.status_code == 400
-        assert "不支持旧版 TEST" in response.json()["detail"]
+        assert "不符合历史盘口格式" in response.json()["detail"]
         assert not list((tmp_path / "backtest" / "datasets").iterdir())
 
 

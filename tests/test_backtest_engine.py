@@ -266,7 +266,7 @@ def test_full_book_above_five_cents_still_protects_against_crossed_exit():
     ],
 )
 def test_legacy_events_cannot_be_replayed_as_full_market_depth(event):
-    with pytest.raises(ValueError, match="不支持旧版 TEST"):
+    with pytest.raises(ValueError, match="不符合历史盘口格式"):
         replay(header(), market(), event)
 
 

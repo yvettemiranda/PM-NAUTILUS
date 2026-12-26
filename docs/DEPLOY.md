@@ -23,7 +23,7 @@ sudo env PM_KEEP_BACKUPS=2147483646 deploy/deploy.sh 'REPLACE_WITH_VERIFIED_FULL
 
 **脚本默认只保留最近 5 份带 `.complete` 标记的部署备份。** 示例通过 `PM_KEEP_BACKUPS` 保留全部现有备份。升级或回滚时可按需设置保留数量，空间不足时先转存或扩容。
 
-脚本在旧服务运行时构建镜像，停机前再次确认模式和钱包状态，停机后复制数据和配置。启动后先确认全部 TEST 账户暂停，再恢复停机前为 RUNNING 的 TEST 账户。脚本不会启用 LIVE。
+脚本在旧服务运行时构建镜像，停机前再次确认模式和钱包状态，停机后复制数据和配置。新服务启动后先检查模拟账户是否为 `PAUSED`。只有停机前为 `RUNNING` 才恢复其运行。脚本不会启用 LIVE。
 
 ### 升级后核对
 
@@ -31,13 +31,13 @@ sudo env PM_KEEP_BACKUPS=2147483646 deploy/deploy.sh 'REPLACE_WITH_VERIFIED_FULL
 curl -fsS -H 'Host: localhost' http://127.0.0.1:8765/api/health
 ```
 
-1. 核对 `revision`、`activeExecutionMode`、`liveExecutionEnabled`、`liveWalletStatus`、`backgroundErrors` 和 `storage`。接口返回 503 时可把 curl 的 `-f` 去掉，读取具体原因。
-2. 登录网页核对账户参数、持仓、运行状态及历史。若 START 请求超时，先查 `/api/dashboard?mode=TEST&account_id=1&details=summary` 的 `strategy.status`，不要重复提交。
+1. 按[运行交接](../HANDOFF.md)核对版本和执行模式，检查 `liveExecutionEnabled`、`liveWalletStatus`、`backgroundErrors` 和 `storage`。接口返回 503 时可把 curl 的 `-f` 去掉，读取具体原因。
+2. 登录网页核对账户参数、持仓、运行状态及历史。若启动请求超时，先查 `/api/dashboard?mode=TEST&account_id=1&details=summary` 的 `strategy.status`，不要重复提交。
 3. 对照 `serviceFreshness` 和 `marketData` 查看扫描和行情恢复。脚本等待健康检查默认 240 秒，恢复 START 和等待行情使用 `PM_MARKET_TIMEOUT`，默认 300 秒。行情超时可能只报告警告。
 
-### 从十账户版本升级
+### 旧多账户版本迁移
 
-仅从十账户切换至单账户时需要此步骤。旧 TEST 2–10 须已暂停，且没有待处理订单、持仓、未结算或待恢复事项。保留全部旧账本。旧脚本不支持账户数变化时，可直接取已验证目标提交中的部署脚本。以下命令使用 `--yes`，执行前确认目标、备份空间和运行状态。
+已使用单一 TEST 账户的部署可跳过本节。旧 TEST 2–10 须已暂停，且没有待处理订单、持仓、未结算或待恢复事项。保留全部旧账本。旧脚本不支持账户数变化时，可直接取已验证目标提交中的部署脚本。以下命令使用 `--yes`，执行前确认目标、备份空间和运行状态。
 
 ```sh
 sudo env PM_KEEP_BACKUPS=2147483646 bash -s -- 'REPLACE_WITH_VERIFIED_FULL_SHA' <<'SCRIPT'
@@ -96,18 +96,19 @@ sudo mkdir -p runtime/server && sudo chown 10001:10001 runtime/server
 )
 ```
 
-等待容器 healthy，按[升级后核对](#升级后核对)检查。空白目录首次启动应为 TEST 1 暂停、LIVE 未启用。主机清理定时器需[另行安装](STORAGE_MAINTENANCE.md)。
+等待容器 healthy，按[升级后核对](#升级后核对)检查。空白目录首次启动应为 TEST 暂停、LIVE 未启用。主机清理定时器需[另行安装](STORAGE_MAINTENANCE.md)。
 
 ## 备份与回滚
 
 | 数据 | 保存方式 |
 | --- | --- |
 | 账本、钱包和模式 | 完整保留 `runtime/server`，容器内为 `/data`，含 TEST、历史账户、LIVE、`execution-mode.json` 和 `wallet/live.vault`。运行中只复制 SQLite 主文件可能遗漏 WAL。 |
+| 历史回测 | 自行导入的行情包位于 `runtime/server/backtest/datasets/`，需要保留的结果另行导出。当前 Compose 仅挂载运行目录，无需独立盘口数据卷。升级不会自动处理已脱离应用的旧卷，迁移前单独核对是否仍需保留。 |
 | 部署配置 | 单独保管 `.env`、实际使用的 Compose 覆盖文件、证书及恢复所需密钥。密码和备份分开保存。 |
 
 部署备份位于 `/var/lib/pm-nautilus-deploy/`，每次目录中有 `runtime-server`、`env.before`、`previous-revision` 及账户状态记录。保留服务器外副本，并在隔离目录验证可恢复性。
 
-失败时先确认容器是否运行、当前版本和是否已有新写入。若服务仍可正常预检，按日常升级命令指定旧版本完整 SHA。服务已停止时参照脚本给出的对应阶段恢复命令。旧版本先在隔离副本验证能读取当前账本、业务分表、微额应收和本地零回款凭证。**不得用旧备份覆盖后来发生的交易、授权或赎回记录。**
+失败时先确认容器是否运行、当前版本和是否已有新写入。若服务仍可正常预检，按日常升级命令指定旧版本完整 SHA。服务已停止时参照脚本给出的对应阶段恢复命令。旧版本先在隔离副本验证能读取当前账本、V2 持仓、业务分表、微额应收和本地零回款凭证。**不得用旧备份覆盖后来发生的交易、授权或赎回记录。**
 
 ### 可选的异地备份
 
@@ -140,5 +141,5 @@ sudo journalctl -u pm-nautilus-offsite-backup --no-pager -n 20
 1. 新机准备同版本源码、Docker 和 HTTPS，暂不启动。旧机暂停新买入，核对开放订单、实际持仓、待确认授权和赎回。保证旧应用不会被开机单元再次拉起。
 2. 在旧机项目目录执行 `sudo docker compose --env-file .env -f compose.yaml stop`，确认进程退出。PAUSE 期间仍可能卖出或赎回，最终备份必须在停机后制作。
 3. 加密传输上述全部数据和配置并核对校验值。有 LIVE 钱包时还可用 [pm-nautilus-final-export](../src/pm_nautilus/final_export.py) 在持有进程锁时导出最终 `.pmnb`。网页在运行中导出的备份仅覆盖导出时点。
-4. 在停机的新机恢复相应目录和卷，执行 `sudo chown -R 10001:10001 runtime/server` 和 `sudo chmod 600 .env`。核对域名、端口、镜像版本、钱包及原赎回门槛。保留原运行模式文件，按[构建和首次启动](#构建和首次启动)启动。
+4. 在停机的新机恢复运行目录、部署配置和自定义挂载，执行 `sudo chown -R 10001:10001 runtime/server` 和 `sudo chmod 600 .env`。核对域名、端口、镜像版本、钱包及原赎回门槛。保留原运行模式文件，按[构建和首次启动](#构建和首次启动)启动。
 5. 对照备份核对全套账本、历史、持仓和参数。保存了 LIVE 模式时，TEST 后台保持停止，网页钱包仍锁定。确认旧机不会再管理同一个钱包后，才可在新机重新解锁、检查和明确启用 LIVE。

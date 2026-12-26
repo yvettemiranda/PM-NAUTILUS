@@ -57,7 +57,7 @@ test('intentional TEST shutdown replaces stale feed/recovery and continued-exit 
 test('ordinary PAUSED TEST keeps the existing controls and exit/settlement explanation',()=>{
   const page=pageAt();page.context.applyDashboardForTest(snapshot(1,{testExecutionSuspended:false,activeExecutionMode:'TEST'}));
   for(const id of controls)assert.equal(page.element(`#${id}`).disabled,false,id);
-  assert.match(page.element('#runtime-status').textContent,/已有仓位仍继续退出和赎回/);
+  assert.match(page.element('#runtime-status').textContent,/已有持仓仍可能卖出、止损或结算/);
   assert.equal(page.element('#run-state-label').textContent,'已暂停');
 });
 
@@ -117,7 +117,7 @@ test('restoring TEST background posts an explicit account-bound confirmation and
   assert.deepEqual(JSON.parse(writes[0].options.body),{confirmation:'RESTORE TEST'});
   assert.equal(requests.some(request=>new URL(request.path,'https://localhost').pathname.endsWith('/start')),false);
   assert.equal(page.ui.strategyStatus,'PAUSED');
-  assert.match(page.element('#message').textContent,/全部账户保持暂停，未启动新增买入/);
+  assert.match(page.element('#message').textContent,/模拟账户仍暂停新买入/);
   assert.equal(page.ui.dashboard.testExecutionSuspended,false);
 });
 

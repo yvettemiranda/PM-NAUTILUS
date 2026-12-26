@@ -307,7 +307,7 @@ test('unknown quotes keep realized profit and cost assets without inventing floa
   assert.equal(element('#unrealized-pnl').textContent,'0.00U');
   assert.equal(element('#net-pnl').textContent,`${Number(realized)>0?'+':''}${Number(realized).toFixed(2)}U`);
   assert.equal(element('#net-pnl').dataset.tone,Number(realized)>0?'positive':Number(realized)<0?'negative':'neutral');
-  assert.match(element('#valuation-note').textContent,/2 笔暂无报价/);assert.match(element('#positions').innerHTML,/当前买盘可卖 <strong>暂无报价/);
+  assert.match(element('#valuation-note').textContent,/2 笔暂无报价/);assert.match(element('#positions').innerHTML,/买盘覆盖份额及估值 <strong>暂无报价/);
   assert.match(element('#positions').innerHTML,/浮盈亏 <strong data-tone="neutral">0.00U（暂计）/);
   assert.equal(ui.performance.points,points);assert.equal(ui.performance.points[1].pnl,null);
  }
@@ -714,11 +714,16 @@ test('redemption details distinguish verified losses from small positive receiva
     {condition_id:'cond1', state:'CREDITED', amount:0, zero_payout_block:'0x50'},
     {condition_id:'cond2', state:'DEFERRED_SMALL', amount:99},
     {condition_id:'cond3', state:'DEFERRED_SMALL', amount:0},
+    {condition_id:'cond4', state:'CONFIRMED', amount:2000000},
+    {condition_id:'cond5', state:'CREDITED', amount:2000000},
   ]}));
   const status = page.element('#redemption-status').textContent;
   assert.match(status, /零回款已核销/);
   assert.match(status, /小额应收 0.000099U/);
   assert.match(status, /小额应收 低于 0.000001U/);
+  assert.match(status, /已确认，待入账/);
+  assert.match(status, /已入账/);
+  assert.doesNotMatch(status, /CONFIRMED|CREDITED/);
 });
 
 test('a wallet read begun before backup restoration cannot replace the newly restored state', async () => {

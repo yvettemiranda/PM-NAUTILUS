@@ -24,7 +24,7 @@
 
 ## 如何读健康状态
 
-`/api/health` 的 `serviceFreshness` 分开报告公开发现和持仓结算查询。检查当前状态、上次成功时间、连续失败次数和受影响市场数。结算逐市场跟踪，其他市场成功不会清除本市场的持续失败。
+`/api/health` 的 `serviceFreshness` 按执行模式汇总。例如在 TEST 后台运行时，`serviceFreshness.TEST.discovery` 报告公开目录扫描，`serviceFreshness.TEST.settlement` 报告持仓结算查询。检查 `status`、`lastSuccessAt`、`consecutiveFailures` 与 `affectedMarketCount`。结算逐市场跟踪，其他市场成功不会清除本市场的持续失败。
 
 | 状态 | 含义 |
 |---|---|
@@ -34,7 +34,7 @@
 
 首次扫描、LIVE 目录和结算查询的覆盖期限为 15 分钟。TEST 目录首次成功后取 15 分钟与扫描间隔加 5 分钟中的较大值。扫描间隔从上一轮结束起算，代码默认 300 秒，Compose 的 `PM_DISCOVERY_SECONDS` 默认 900 秒，对应 TEST 覆盖期限 20 分钟。发起新扫描不会重置上次成功时间。
 
-这些提示用于诊断。HTTP 200 仍可能伴有关注项。盘口是否可交易另看 [`marketData`](MARKET_AVAILABILITY.md)。公共行情连接在服务生命周期内复用默认 TLS 上下文，更新系统信任配置后须重建服务才能采用。
+这些提示用于诊断。HTTP 200 仍可能伴有关注项。盘口是否可交易另看 [`marketData`](MARKET_AVAILABILITY.md)。查看实际执行模式和模拟策略状态时参照[运行交接](../HANDOFF.md)。公共行情连接在服务生命周期内复用默认 TLS 上下文，更新系统信任配置后须重建服务才能采用。
 
 ## 回归入口
 

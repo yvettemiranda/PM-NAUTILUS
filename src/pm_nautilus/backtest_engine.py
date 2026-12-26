@@ -33,7 +33,7 @@ class UnsupportedReplayFormat(ValueError):
     """A partial order book from a legacy recording cannot be replayed as full depth."""
 
     def __init__(self):
-        super().__init__("不支持旧版 TEST 录制格式，请导入独立的 NDJSON 或 gzip 历史行情包")
+        super().__init__("该文件不符合历史盘口格式，请导入标准 NDJSON 行情包或其 gzip 压缩文件")
 
 
 @contextmanager

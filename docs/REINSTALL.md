@@ -47,4 +47,4 @@ docker build --target verify --build-arg GIT_REVISION="$(git rev-parse HEAD)" .
 PM_LIVE_ENABLED=false uv run --frozen pm-nautilus --offline --data-dir runtime/environment-check
 ```
 
-打开 [本机页面](http://127.0.0.1:8765)，检查 TEST 1 显示 `PAUSED`，LIVE 未启用。离线预览没有实时行情，按 Ctrl+C 停止。需要公开行情时，可另用 `PM_LIVE_ENABLED=false uv run --frozen pm-nautilus --data-dir runtime/local`。源码和数据目录分开管理，敏感配置、日志、备份和数据库均不得提交。
+打开 [本机页面](http://127.0.0.1:8765)，检查 TEST 显示 `PAUSED`，LIVE 未启用。离线预览没有实时行情，按 Ctrl+C 停止。需要公开行情时，可另用 `PM_LIVE_ENABLED=false uv run --frozen pm-nautilus --data-dir runtime/local`。源码和数据目录分开管理，敏感配置、日志、备份和数据库均不得提交。

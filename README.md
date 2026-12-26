@@ -1,18 +1,18 @@
 # PM-NAUTILUS
 
-基于 NautilusTrader 的 Polymarket 交易程序。模拟账户使用公开实时行情。历史回测使用导入的盘口数据和独立账本。实盘另有钱包、执行器和账本。
+基于 NautilusTrader 的 Polymarket 交易程序。提供一个实时模拟账户、独立历史回测和实盘模式。三者的资金与账本分开管理。
 
-[当前部署](HANDOFF.md) · [策略与参数](docs/STRATEGY_PREFERENCES.md) · [市场与行情诊断](docs/MARKET_COMPATIBILITY.md) · [回测与导出](docs/BACKTEST.md) · [部署和恢复](docs/DEPLOY.md)
+[服务状态与交接](HANDOFF.md) · [策略与参数](docs/STRATEGY_PREFERENCES.md) · [市场与行情诊断](docs/MARKET_COMPATIBILITY.md) · [回测与导出](docs/BACKTEST.md) · [部署和恢复](docs/DEPLOY.md)
 
 ## 三种使用方式
 
 | 使用方式 | 数据和资金 | 交易范围 |
 |---|---|---|
-| TEST 1 | 公开实时盘口，独立模拟资金 | 识别 V1 和 V2，YES 与 NO 使用同一套筛选规则 |
-| 历史回测 | 导入的历史盘口，单独设置期初资金和参数 | 可以多次回放和逐笔对照，结果受数据覆盖和缺口影响 |
-| LIVE | 真实钱包和独立账本 | 当前代码只接受 V1，启用后仍需单独启动 |
+| TEST 模拟账户 | 公开实时盘口，独立模拟资金 | 识别 V1 和 V2，YES 与 NO 使用同一套筛选规则 |
+| 历史回测 | 自行导入历史盘口，单独设置期初资金和参数 | 网页从空仓回放。确认结算先计应收，有对应到账记录后才可再次使用这笔资金 |
+| LIVE | 真实钱包和独立账本 | 仅支持 V1，启用后仍需单独启动新增买入 |
 
-**暂停会停止新买入并尝试撤销未完成买单。** 已有持仓仍可能卖出、止损或结算。TEST 与 LIVE 后台互斥。关闭网页不会停止服务。迁移或备份前请按[运维手册](docs/DEPLOY.md)停止写入。
+**暂停会停止新买入并尝试撤销未完成买单。** 已有持仓仍可能卖出、止损或结算。TEST 与 LIVE 后台互斥。关闭网页不会停止服务。迁移时请按[运维手册](docs/DEPLOY.md)停机后制作最终备份。
 
 ## 在本机运行 TEST
 
@@ -22,18 +22,20 @@
 git clone --branch main https://github.com/yvettemiranda/PM-NAUTILUS.git
 cd PM-NAUTILUS
 uv sync --frozen --extra dev
-uv run --frozen pm-nautilus --data-dir runtime/local
+PM_LIVE_ENABLED=false uv run --frozen pm-nautilus --data-dir runtime/local
 ```
 
-打开[本地页面](http://127.0.0.1:8765)。新目录会建立一个暂停的 TEST 账户，初始模拟资金为 100U。先核对每轮预算、买价、周期及退出条件，再点击 START。已有目录沿用账本中的参数。[公开配置样例](config/README.md)不会自动覆盖账户。
+打开[本地页面](http://127.0.0.1:8765)。新目录会建立一个暂停的 TEST 账户，初始模拟资金为 100U。先核对每轮预算、买价、周期及退出条件，再点击右上角的启动按钮。已有目录沿用账本中的参数。[公开配置样例](config/README.md)不会自动覆盖账户。
 
 只想预览页面时，可以用独立目录离线启动。
 
 ```sh
-uv run --frozen pm-nautilus --offline --data-dir runtime/ui-preview
+PM_LIVE_ENABLED=false uv run --frozen pm-nautilus --offline --data-dir runtime/ui-preview
 ```
 
 ## 从哪里查问题
+
+查看正在运行的服务器时，先按[运行交接](HANDOFF.md)核对实际版本、执行模式、行情和结算状态。
 
 | 想了解什么 | 对应说明 |
 |---|---|

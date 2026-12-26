@@ -20,8 +20,12 @@ from test_runtime import setup
 @pytest.mark.parametrize("position_limit", [0, 1, None])
 @pytest.mark.parametrize("unavailable", [False, True])
 def test_test_summary_matches_detailed_response_with_unpriced_owned_rights(
-    tmp_path, position_limit, unavailable
+    tmp_path, position_limit, unavailable, monkeypatch
 ):
+    # Compare the complete responses at the same instant. The runtime clock
+    # in setup() doesn't govern the monotonic clock used by heldBookGaps.
+    now = 0.0
+    monkeypatch.setattr("pm_nautilus.market_timing.monotonic", lambda: now)
     runtime, _, token = setup(tmp_path)
     try:
         runtime.book("1", [(15_000, 100_000_000)], [(20_000, 50_000_000)])
@@ -38,6 +42,7 @@ def test_test_summary_matches_detailed_response_with_unpriced_owned_rights(
         runtime.evaluations["ignored"] = ("READY", None)
         before = deepcopy(runtime.business)
         changes = runtime.store.db.total_changes
+        now = 1.25
         detailed = views.dashboard(runtime, limit=100, position_limit=position_limit)
         summary = views.dashboard(runtime, limit=0, position_limit=position_limit)
         # Only candidate details were omitted. Hidden/unpriced positions still
@@ -47,6 +52,10 @@ def test_test_summary_matches_detailed_response_with_unpriced_owned_rights(
         detailed.pop("updatedAt")
         summary.pop("updatedAt")
         assert summary == detailed
+        assert summary["marketScan"]["diagnostics"]["heldBookGaps"]["heldSeconds"] == 1.25
+        now += 0.5
+        later = views.dashboard(runtime, limit=0, position_limit=position_limit)
+        assert later["marketScan"]["diagnostics"]["heldBookGaps"]["heldSeconds"] == 1.75
         assert summary["positionCount"] == 2
         assert summary["portfolio"]["totalFunds"] is None
         assert runtime.business == before

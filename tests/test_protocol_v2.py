@@ -6,10 +6,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
-import msgspec
 import pytest
 
-from pm_nautilus.capture_feed import MarketCapture
 from pm_nautilus.config import Preferences, micros
 from pm_nautilus.live import LiveExecution
 from pm_nautilus.market import (
@@ -279,19 +277,19 @@ def test_unverified_v2_is_reported_then_confirmed_and_credited_once_across_resta
 
 
 @pytest.mark.parametrize("version", ["v1", "v2"])
-def test_capture_and_replay_keep_protocol_bound_fractional_settlement(version):
-    pair = [replace(t, protocol_version=version) for t in tokens()]
-    rows = []
-    runtime = SimpleNamespace(tokens={t.token_id: t for t in pair}, faulted=False, official_tags=[])
-    recorder = SimpleNamespace(epoch=0, submit_many=lambda payload: rows.extend(payload) or True)
-    capture = MarketCapture(runtime, recorder)
-    capture.active, capture.needs_baseline = True, False
-    capture.at_ms = lambda: START + 60_001
-    capture.settlement(pair[0], {"1": 640_000, "2": 360_000})
-    metadata, payout = msgspec.json.decode(msgspec.json.encode(rows))
-    metadata["atMs"] = START
-    assert all(t["protocol_version"] == version for t in metadata["tokens"])
-    assert payout["protocolVersion"] == version
+def test_replay_keeps_protocol_bound_fractional_settlement(version):
+    metadata = {
+        "type": "market",
+        "atMs": START,
+        "tokens": [asdict(replace(t, protocol_version=version)) for t in tokens()],
+    }
+    payout = {
+        "type": "settlement",
+        "atMs": START + 60_001,
+        "conditionId": "condition",
+        "protocolVersion": version,
+        "payouts": {"1": 640_000, "2": 360_000},
+    }
     feed = [header(), metadata, book("1"), book("2", bid=970_000, ask=980_000)]
     assert replay(*feed, payout)["summary"]["endingCash"] == "32"
     with pytest.raises(ValueError):

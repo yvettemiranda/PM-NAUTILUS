@@ -63,9 +63,9 @@ class TestMarketService(MarketService):
         return await super().get(url, **params)
 
 
-def create_market_service(runtime, transport=None, hub=None, *, capture=None):
+def create_market_service(runtime, transport=None, hub=None):
     kind = TestMarketService if type(runtime) is TestRuntime else MarketService
-    return kind(runtime, transport=transport, hub=hub, capture=capture)
+    return kind(runtime, transport=transport, hub=hub)
 
 
 class TestMarketHub(PublicMarketHub):
@@ -263,7 +263,7 @@ class TestMarketHub(PublicMarketHub):
             and type(msg.get("timestamp", 0)) in (str, int)
             and self._passive_test_frame(allowed)
         ):
-            # These notifications have no book, capture or drain action, even
+            # These notifications have no book or drain action, even
             # with pending candidates. Retain the hub's timestamp validation
             # before skipping the per-account intersection of up to 200 IDs.
             int(msg.get("timestamp", 0))

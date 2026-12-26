@@ -6,64 +6,11 @@
 
 单次回测最长 366 天。网页一次运行一个任务，最多保存 8 份行情包，每份上限 256 MiB。结果统计所有成交，但明细最多返回 5,000 笔。需要逐笔核对时应检查明细是否截断。超出网页资源限制时可缩短区间或在本地运行。
 
-## TEST 1 持续录制
+## 输入文件与数据缺口
 
-Docker Compose 默认启用录制和同盘归档。TEST 1 运行时复用已订阅的公开行情，暂停或中断时会出现缺口。回测页显示录制状态、占用空间和可下载日期。录制按 15 分钟或文件大小分段，也可点击「封存当前分段」。异常中止时尚未封存的内容可能丢失。
+每次导入一个独立的 NDJSON 文件或其 gzip 压缩包。旧版 TEST 专用分段及其合并包缺少完整的卖盘深度，不能当作标准行情包导入。
 
-录制保留市场资料、盘口就绪和断流状态、5¢ 及以下的卖档，以及可能持仓的买盘深度。回放仍能模拟更高价格的卖出。结算仅使用 TEST 已观测确认的结果。
-
-- 最高买价不能超过 5¢。市场类型、栏目、时长、进度和扩展市场设置不能超出已记录的候选范围。未订阅市场的行情无法重建。
-- 同一帧中，若某个合约的行情序号连续但交易所时间回退，增量记录中的 `venueMs` 保存该合约实际生效的时间。缺少此字段的旧录制采用整帧时间。
-- 退订、暂停、重启和写入失败都可能造成缺口。跨缺口要等新快照，再使用该盘口。缺少持仓估值时净值留空，不能延用旧报价。
-
-逐日下载的 tar 包包含原始 `.ndjson.gz` 分段，按分段开始时刻的北京时间归属日期。解包到同一目录并保留原文件名。在装好项目依赖的电脑上可直接回测目录，参数文件使用[公开参数格式](../config/README.md)。每次运行请使用新的输出文件名。
-
-```sh
-uv run --frozen python -m pm_nautilus.backtest_cli /path/to/segments /path/to/results.json \
-  --preferences /path/to/parameters.json --cash 100 \
-  --start 2026-11-15T00:00:00+08:00 --end 2026-11-30T00:00:00+08:00
-```
-
-短区间可合并为网页能导入的行情包。
-
-```sh
-uv run --frozen python -m pm_nautilus.capture_replay /path/to/tape.ndjson.gz --directory /path/to/segments
-```
-
-### 本机归档与容量预警
-
-Compose 使用独立的 `test-recordings` 卷。原生运行时用 `PM_TEST_CAPTURE_ENABLED=true` 和 `PM_TEST_CAPTURE_AUTO_ARCHIVE=true` 分别开启录制和自动归档。默认目录为数据目录下的 `test-recordings/`，可用 `PM_TEST_CAPTURE_DIR`、`PM_TEST_CAPTURE_MAX_GIB` 和 `PM_TEST_CAPTURE_RESERVE_GIB` 调整路径、录制配额和预留空间。
-
-| 范围 | 默认上限 | 达到上限后 |
-| --- | --- | --- |
-| 录制区 | 4 GiB | 暂停写入，归档腾出配额后自动恢复并标注缺口 |
-| 本机归档区 | 8 GiB 或 8192 段，先到为准 | 保留旧文件，暂停归档，录制区有余量时仍可继续写入 |
-| 磁盘保护 | 至少保留 12 GiB 或磁盘总量的 20%，取较高值 | 空间或 inode 不足时暂停写入和归档 |
-
-录制区达到 75% 或已满时，后台每 30 秒最多处理一个最早封存段。归档前校验 gzip 完整性、录制头尾、时间和编号，并计算 SHA-256。单段压缩文件上限 64 MiB，解压上限 2 GiB，校验限时 90 秒。校验失败会保留原件并延后重试。下载期间暂停移动文件和释放副本。
-
-归档用硬链接将分段移入同卷的 `archive/` 并保存校验记录。**同盘归档不会释放物理磁盘空间，也不能抵御磁盘损坏。** 长期留存和迁移服务器时，须另行导出录制文件。关闭自动归档后，原有归档仍可查看和下载。
-
-`GET /api/backtest/capture` 的 `bytes` 和 `remainingBytes` 只计算录制区，`archiveBytes` 和 `archiveCount` 只计算归档区，`sealedCount` 和逐日下载涵盖两区。任一区达到 80% 时，相应的 `quotaWarning` 或 `archiveWarning` 会提示。归档状态 `full`、`disk_low`、`error` 分别表示归档额度不足、磁盘保护、校验或读写失败。
-
-手工归档需先停止录制进程。第一条命令只预览，第二条最多处理一个分段，`--limit` 可设为 1 至 4。可在归档目录内执行 `sha256sum -c -- *.sha256` 核验文件。
-
-```sh
-uv run --frozen python -m pm_nautilus.capture_archive --directory /path/to/segments
-uv run --frozen python -m pm_nautilus.capture_archive --directory /path/to/segments --apply --limit 1
-```
-
-### 下载、恢复和手动释放
-
-本地回放目录时会同时读取 `archive/`。迁移或回退前，逐日导出两区内容并核对独立副本。已缺录的行情无法通过归档补回。
-
-**以下命令会删除已核验的服务器副本。** 先下载并解包封存段，确认本地副本已妥善保存，再指定解包目录和应用 HTTPS 地址。密码按提示输入。工具按时间顺序验证 gzip 和 SHA-256，遇到缺少本地副本的分段就停止。
-
-```sh
-uv run --frozen python -m pm_nautilus.capture_admin /path/to/segments --url https://your-app.example --release
-```
-
-释放后检查当前进程的最近写入时间 `lastWriteMs` 是否持续前进。最后封存时间 `latestSealedMs` 可能落后。核对录制状态并在回测结果中标出停录区间。
+从第一条缺失的行情起标注断流，恢复时提供新盘口快照。在收到快照前，受影响的盘口不能用于模拟成交。仅有价格走势、历史盈亏或账户成交明细时，无法推断当时的完整深度。
 
 ## 准备真实历史盘口
 

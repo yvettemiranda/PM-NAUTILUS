@@ -22,7 +22,6 @@ from websockets.exceptions import ConnectionClosed
 
 from .config import SCALE, micros
 from .books import Book
-from .capture_feed import MarketCapture
 from .rules import Token, Fees, SUPPORTED_CLOB_TICKS
 from .market_availability import (
     market_assets,
@@ -314,16 +313,9 @@ def resolution(raw, token, *, known_tokens=(), mode="TEST"):
 
 
 class MarketService:
-    def __init__(self, runtime, transport=None, hub=None, *, capture=None):
+    def __init__(self, runtime, transport=None, hub=None):
         self.runtime = runtime
         self.hub = hub
-        self.capture = (
-            MarketCapture(runtime, capture)
-            if capture is not None and getattr(runtime, "mode", None) == "TEST"
-            else None
-        )
-        if self.capture is not None:
-            runtime.capture_observer = self.capture
         self.http = (
             hub.http if hub is not None else httpx.AsyncClient(timeout=30, transport=transport)
         )
@@ -367,10 +359,6 @@ class MarketService:
             hub.unsupported_ticks.update(self.unsupported_ticks)
             for tid, at in self._tick_at.items():
                 hub._tick_at[tid] = max(at, hub._tick_at.get(tid, 0))
-
-    def capture_control(self, *, refresh=False):
-        if self.capture is not None:
-            self.capture.observe("sync", refresh)
 
     def stream_state(self, group, state, error=None):
         entry = self.streams.setdefault(group, {})
@@ -705,7 +693,6 @@ class MarketService:
                 consecutiveFailures=0,
                 failureSince=None,
             )
-            self.capture_control(refresh=True)
             r.drain()
             await self.sync_subscriptions()
         except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
@@ -953,8 +940,6 @@ class MarketService:
                     self._availability_subscribe_pending.add(tid)
                     self._availability_fresh_requested_at[tid] = requested_at
                     unavailable.pop(tid, None)
-                if self.capture is not None:
-                    self.capture.observe("availability", ids, "recovering")
                 self.runtime.dirty.add(self.runtime.cycle_id(token))
                 await self.sync_subscriptions()
             return
@@ -998,8 +983,6 @@ class MarketService:
                 "lastError": None,
             }
         self.runtime.disconnect(ids)
-        if self.capture is not None:
-            self.capture.observe("availability", ids, "unavailable")
         self.recovering_ids().difference_update(ids)
         self._availability_fresh_pending.difference_update(ids)
         self._availability_subscribe_pending.difference_update(ids)
@@ -1082,7 +1065,6 @@ class MarketService:
                 msg, resync = self.feed.changes(r, allowed, msg)
                 if _prepared is not None and _prepared.raw is not msg:
                     _prepared = None
-            affected = [] if self.capture is not None and self.capture.recording() else None
             for index, change in enumerate(msg.get("price_changes", [])):
                 tid = change.get("asset_id")
                 if tid not in allowed or msg.get("market") != r.tokens[tid].condition_id:
@@ -1106,11 +1088,6 @@ class MarketService:
                     r.checkpoint_shadow(tid, shadow)
                     r.native.feed_delta(r.tokens[tid], b, side, levels)
                     r.dirty.add(r.cycle_id(r.tokens[tid]))
-                    if affected is not None:
-                        affected.append((tid, change["side"], levels))
-            if affected is not None:
-                # Capture a whole exchange frame before strategy evaluation.
-                self.capture.observe("deltas", affected, ts // 1_000_000)
             r.drain()
             return resync
         elif kind == "book":
@@ -1143,8 +1120,6 @@ class MarketService:
                     self._availability_timestamp_floor.pop(tid, None)
                     self.recovering_ids().discard(tid)
                     if was_recovering:
-                        if self.capture is not None:
-                            self.capture.observe("availability", {tid}, "ready")
                         r.dirty.add(r.cycle_id(r.tokens[tid]))
                         r.drain()
         elif kind == "tick_size_change":
@@ -1154,8 +1129,6 @@ class MarketService:
                 if tick is None:
                     return
                 t = replace(r.tokens[tid], tick=tick)
-                if self.capture is not None:
-                    self.capture.observe("tick", tid, t.tick)
                 if t.tick not in SUPPORTED_CLOB_TICKS:
                     self.unsupported_ticks[tid] = t.tick
                     self._save_tick_quarantine()
@@ -1284,8 +1257,6 @@ class MarketService:
                     )
                 service._availability_fresh_pending.update(ids)
                 service.recovering_ids().update(ids)
-                if service.capture is not None:
-                    service.capture.observe("availability", ids, "recovering")
                 for tid in ids:
                     service._availability_fresh_requested_at[tid] = now
             requests = BaselineRequests((s, ids & due) for s, ids in subscriptions.items())
@@ -1471,7 +1442,6 @@ class MarketService:
                     # running more than one hint-triggered scan at a time.
                     self.scan_task = asyncio.create_task(self.run_scan())
                 self.runtime.refresh_eligibility()
-                self.capture_control(refresh=True)
                 self.runtime.drain()
                 if self._scan_finished_at is not None:
                     # Preserve startup ordering: do not subscribe persisted open
@@ -1519,10 +1489,6 @@ class MarketService:
     async def close(self):
         self.closed = True
         self.discovery_status["enabled"] = False
-        if self.capture is not None:
-            self.capture.observe("stop")
-            if getattr(self.runtime, "capture_observer", None) is self.capture:
-                del self.runtime.capture_observer
         tasks = (
             list(self.tasks.values())
             + ([self.loop_task] if self.loop_task else [])
@@ -1776,7 +1742,6 @@ class PublicMarketHub(MarketService):
                 service.runtime.add_tokens(closed, [t["id"] for t in self.categories])
                 del closed
                 service.runtime.store.put("categories", service.categories)
-                service.capture_control(refresh=True)
                 service.runtime.drain()
                 self.consumer_versions[service] = self.discovery_version
                 self.consumer_market_scopes[service] = scope

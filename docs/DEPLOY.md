@@ -33,7 +33,7 @@ curl -fsS -H 'Host: localhost' http://127.0.0.1:8765/api/health
 
 1. 核对 `revision`、`activeExecutionMode`、`liveExecutionEnabled`、`liveWalletStatus`、`backgroundErrors` 和 `storage`。接口返回 503 时可把 curl 的 `-f` 去掉，读取具体原因。
 2. 登录网页核对账户参数、持仓、运行状态及历史。若 START 请求超时，先查 `/api/dashboard?mode=TEST&account_id=1&details=summary` 的 `strategy.status`，不要重复提交。
-3. 对照 `serviceFreshness` 和 `marketData` 查看扫描和行情恢复。脚本等待健康检查默认 240 秒，恢复 START 和等待行情使用 `PM_MARKET_TIMEOUT`，默认 300 秒。行情超时可能只报告警告。录制状态见[录制说明](BACKTEST.md)。
+3. 对照 `serviceFreshness` 和 `marketData` 查看扫描和行情恢复。脚本等待健康检查默认 240 秒，恢复 START 和等待行情使用 `PM_MARKET_TIMEOUT`，默认 300 秒。行情超时可能只报告警告。
 
 ### 从十账户版本升级
 
@@ -104,7 +104,6 @@ sudo mkdir -p runtime/server && sudo chown 10001:10001 runtime/server
 | --- | --- |
 | 账本、钱包和模式 | 完整保留 `runtime/server`，容器内为 `/data`，含 TEST、历史账户、LIVE、`execution-mode.json` 和 `wallet/live.vault`。运行中只复制 SQLite 主文件可能遗漏 WAL。 |
 | 部署配置 | 单独保管 `.env`、实际使用的 Compose 覆盖文件、证书及恢复所需密钥。密码和备份分开保存。 |
-| 盘口录制 | 独立卷 `test-recordings` 挂载到 `/recordings`，包含录制区和本机归档。部署备份不含该卷。迁移时单独转移并逐段核对 SHA-256，避免用带 `--volumes` 的清理命令。 |
 
 部署备份位于 `/var/lib/pm-nautilus-deploy/`，每次目录中有 `runtime-server`、`env.before`、`previous-revision` 及账户状态记录。保留服务器外副本，并在隔离目录验证可恢复性。
 
@@ -134,12 +133,12 @@ sudo systemctl start pm-nautilus-offsite-backup.service   # 先手动跑一次
 sudo journalctl -u pm-nautilus-offsite-backup --no-pager -n 20
 ```
 
-在目标存储确认对象可下载后，再执行 `sudo systemctl enable --now pm-nautilus-offsite-backup.timer`。恢复时在隔离目录解压，核对 `manifest.json` 和 `data/`，另行恢复配置与录制卷。
+在目标存储确认对象可下载后，再执行 `sudo systemctl enable --now pm-nautilus-offsite-backup.timer`。恢复时在隔离目录解压，核对 `manifest.json` 和 `data/`，另行恢复配置。
 
 ## 换服务器迁移
 
 1. 新机准备同版本源码、Docker 和 HTTPS，暂不启动。旧机暂停新买入，核对开放订单、实际持仓、待确认授权和赎回。保证旧应用不会被开机单元再次拉起。
 2. 在旧机项目目录执行 `sudo docker compose --env-file .env -f compose.yaml stop`，确认进程退出。PAUSE 期间仍可能卖出或赎回，最终备份必须在停机后制作。
-3. 加密传输上述全部数据、配置及录制卷并核对校验值。有 LIVE 钱包时还可用 [pm-nautilus-final-export](../src/pm_nautilus/final_export.py) 在持有进程锁时导出最终 `.pmnb`。网页在运行中导出的备份仅覆盖导出时点。
+3. 加密传输上述全部数据和配置并核对校验值。有 LIVE 钱包时还可用 [pm-nautilus-final-export](../src/pm_nautilus/final_export.py) 在持有进程锁时导出最终 `.pmnb`。网页在运行中导出的备份仅覆盖导出时点。
 4. 在停机的新机恢复相应目录和卷，执行 `sudo chown -R 10001:10001 runtime/server` 和 `sudo chmod 600 .env`。核对域名、端口、镜像版本、钱包及原赎回门槛。保留原运行模式文件，按[构建和首次启动](#构建和首次启动)启动。
 5. 对照备份核对全套账本、历史、持仓和参数。保存了 LIVE 模式时，TEST 后台保持停止，网页钱包仍锁定。确认旧机不会再管理同一个钱包后，才可在新机重新解锁、检查和明确启用 LIVE。

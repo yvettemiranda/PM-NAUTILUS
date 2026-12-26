@@ -1234,9 +1234,6 @@ class RedemptionService:
                             )
                             payouts = resolution(raw, token, known_tokens=peers, mode=r.mode)
                             if payouts is not None and r.store.generation == generation:
-                                capture = getattr(r, "capture_observer", None)
-                                if capture is not None:
-                                    capture.observe("settlement", token, payouts)
                                 self.identify(token, payouts)
                                 enqueue_claims()
                             if health is not None and r.store.generation == generation:

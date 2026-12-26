@@ -1,3 +1,4 @@
+import gzip
 import hashlib
 import json
 from dataclasses import asdict
@@ -5,7 +6,9 @@ from dataclasses import asdict
 import pytest
 from nautilus_trader.common.component import TestClock as ReplayClock
 
+from pm_nautilus.backtest_cli import main as run_cli
 from pm_nautilus.backtest_engine import NS_PER_MS, run_backtest
+from pm_nautilus.config import Preferences
 from pm_nautilus.rules import Fees, Token
 from pm_nautilus.test_runtime import create_runtime
 
@@ -205,3 +208,58 @@ def test_checkpoint_replays_open_position_in_scratch_and_rejects_lookahead(tmp_p
             checkpoint_at_ms=START,
             preferences={"maxBuyPriceCents": "1.9"},
         )
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_cli_reads_one_independent_dataset_by_content(tmp_path, compressed):
+    source, config, output = (tmp_path / name for name in ("input", "profile", "output"))
+    config.write_text(Preferences().model_dump_json(), encoding="utf-8")
+    batch = {
+        "type": "delta_batch",
+        "atMs": START + 2_000,
+        "changes": [{"tokenId": "1", "side": "BUY", "levels": [[450_000, 50_000_000]]}],
+    }
+    data = "\n".join(
+        map(json.dumps, [header(), market(), book("1"), book("2", bid=970_000, ask=980_000), batch])
+    ).encode()
+    source.write_bytes(gzip.compress(data) if compressed else data)
+    run_cli([str(source), str(output), "--preferences", str(config), "--cash", "1"])
+    assert json.loads(output.read_text())["summary"]["endingCash"] == "22.5"
+
+
+def test_full_book_above_five_cents_still_protects_against_crossed_exit():
+    result = replay(
+        header(),
+        market(),
+        book("1"),
+        book("2", bid=970_000, ask=980_000),
+        book("1", START + 2_000, bid=450_000, ask=400_000),
+    )
+    assert [row["side"] for row in result["fills"]] == ["BUY"]
+    assert result["summary"]["endingEquity"] is None
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        {"type": "scope", "atMs": START},
+        book("1") | {"bidCovered": False},
+        {"type": "delta_batch", "atMs": START, "changes": [], "touches": [1]},
+        {"type": "gap", "atMs": START, "detached": True, "tokenIds": ["1"]},
+    ],
+)
+def test_legacy_events_cannot_be_replayed_as_full_market_depth(event):
+    with pytest.raises(ValueError, match="不支持旧版 TEST"):
+        replay(header(), market(), event)
+
+
+def test_gzip_replay_limits_read_size_before_decoding(tmp_path, monkeypatch):
+    from pm_nautilus import backtest_engine
+
+    monkeypatch.setattr(backtest_engine, "MAX_LINE_BYTES", 128)
+    dataset = tmp_path / "long.ndjson.gz"
+    dataset.write_bytes(gzip.compress(b"x" * 10_000))
+    with backtest_engine.open_replay_input(dataset) as raw:
+        with pytest.raises(ValueError, match="单行回测数据超长"):
+            run_backtest(raw, preferences={}, starting_cash="1")
+        assert raw.tell() == 129

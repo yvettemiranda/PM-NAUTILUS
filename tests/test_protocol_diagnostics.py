@@ -2,20 +2,11 @@
 
 import asyncio
 from dataclasses import replace
-from types import SimpleNamespace
 
-from pm_nautilus.app import capture_summary
 from pm_nautilus.depth_observer import DepthObserver, depth_result
 from pm_nautilus.rules import Fill
 from pm_nautilus.views import dashboard
 from test_runtime import setup
-
-
-def test_capacity_summary_never_exports_paths_or_raw_errors():
-    value = dict(status="recording", archiveWarning=True, archiveBytes=42)
-    recorder = SimpleNamespace(status=lambda: value | dict(error="private", days=["secret-path"]))
-    assert capture_summary(recorder) == value
-    assert capture_summary(None) == {"status": "error"}
 
 
 def test_quote_tiers_are_cumulative_and_symmetric():

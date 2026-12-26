@@ -5,7 +5,7 @@ import {pageHarness} from './ui-app-harness.mjs';
 test('market diagnostics distinguish discovery, quotes, holdings, delayed depth and warnings', () => {
   const {context, element} = pageHarness();
   const dashboard = {
-    executionMode: 'TEST', capture: {status: 'recording', archiveWarning: true},
+    executionMode: 'TEST',
     marketScan: {
       discoveryCounts: {ACCEPTED_V1: 50, ACCEPTED_V2: 6, INVALID_IDENTITY: 3},
       diagnostics: {
@@ -18,7 +18,7 @@ test('market diagnostics distinguish discovery, quotes, holdings, delayed depth 
   };
   context.renderMarketDiagnostics(dashboard);
   assert.equal(element('#market-diagnostics').hidden, false);
-  assert.match(element('#protocol-summary').textContent, /V1 50 · V2 6.*录制.*结算待核查/);
+  assert.equal(element('#protocol-summary').textContent, '上次全量收录 V1 50 · V2 6 · 结算待核查');
   assert.match(element('#protocol-holdings').textContent, /V2.*持仓 2 笔.*-1.00U/);
   assert.match(element('#protocol-exclusions').textContent, /标识不完整 3/);
   assert.match(element('#protocol-filters').textContent, /比赛已开始 8/);

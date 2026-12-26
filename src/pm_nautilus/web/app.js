@@ -1218,15 +1218,11 @@ function renderMarketDiagnostics(dashboard) {
   if (panel.hidden) return;
   const summary = $("#protocol-summary");
   const counts = scan.discoveryCounts;
-  const cap = dashboard.capture;
-  const warn = cap?.archiveWarning || cap?.quotaWarning ||
-    ["disk_low", "error", "quota_full"].includes(cap?.status);
-  const alerts = [warn && "录制空间或状态需检查", d.settlementError && "结算待核查"].filter(Boolean);
   const directory = counts
     ? `上次全量收录 V1 ${formatCount(counts.ACCEPTED_V1)} · V2 ${formatCount(counts.ACCEPTED_V2)}`
     : "等待完整目录";
-  summary.textContent = [directory, ...alerts].join(" · ");
-  summary.classList.toggle("has-warning", Boolean(alerts.length));
+  summary.textContent = d.settlementError ? `${directory} · 结算待核查` : directory;
+  summary.classList.toggle("has-warning", Boolean(d.settlementError));
   const reasons = (items) => Object.entries(items ?? {})
     .filter(([key, count]) => !key.startsWith("ACCEPTED_") && count > 0)
     .sort((a, b) => b[1] - a[1])
@@ -1271,11 +1267,6 @@ function renderMarketDiagnostics(dashboard) {
     }),
     `本次运行按订单统计，成交 ${obs.delayMs} 毫秒后复查同价或更优公开深度。仅供观察，无法推断实盘成交。`,
   ].join("\n") : "暂无样本";
-  const size = n => (Number(n || 0) / 1073741824).toFixed(2);
-  const states = {recording:"录制中", idle:"空闲", ready:"就绪", disk_low:"磁盘不足", quota_full:"配额用尽", error:"异常", ok:"正常", full:"归档已满", starting:"启动中"};
-  $("#protocol-capture").textContent = cap
-    ? `${states[cap.status] || cap.status} · 录制区 ${size(cap.bytes)} / ${size(cap.maxBytes)} GiB · 同盘归档 ${size(cap.archiveBytes)} / ${size(cap.archiveMaxBytes)} GiB（${cap.archiveEnabled ? states[cap.archiveStatus] || cap.archiveStatus : "未启用"}）· 本次缺口 ${formatCount(cap.gapCount)} 次`
-    : "仅在 TEST 1 开启录制后显示";
 }
 
 function renderScanStatus(status) {

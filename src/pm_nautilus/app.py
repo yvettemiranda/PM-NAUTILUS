@@ -3,7 +3,6 @@
 import argparse
 import fcntl
 import json
-import logging
 import os
 import re
 import secrets
@@ -20,9 +19,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .config import Preferences, units
 from .backtest_web import BacktestService, backtest_router
-from .capture import CaptureRecorder
 from .depth_observer import DepthObserver
-from .capture_web import capture_router
 from .test_market import TestMarketHub as PublicMarketHub
 from .test_metadata import share_test_metadata
 from .test_market import create_market_service as MarketService
@@ -54,46 +51,6 @@ from .web_security import (
     require_secure_wallet_request as _require_secure_wallet_request,
     secret_matches as _secret_matches,  # noqa: F401 - retained public alias
 )
-
-
-LOG = logging.getLogger(__name__)
-GIB = 1024**3
-
-
-def _test_capture(root, public_data):
-    if not public_data or os.getenv("PM_TEST_CAPTURE_ENABLED", "").lower() != "true":
-        return None
-    return CaptureRecorder(
-        Path(os.getenv("PM_TEST_CAPTURE_DIR") or root / "test-recordings"),
-        max_bytes=int(os.getenv("PM_TEST_CAPTURE_MAX_GIB", "4")) * GIB,
-        auto_archive=os.getenv("PM_TEST_CAPTURE_AUTO_ARCHIVE", "").lower() == "true",
-        min_free_bytes=int(os.getenv("PM_TEST_CAPTURE_RESERVE_GIB", "12")) * GIB,
-    )
-
-
-def capture_summary(recorder):
-    """Expose aggregate capacity and freshness, never paths or internal errors."""
-    keys = (
-        "status",
-        "bytes",
-        "maxBytes",
-        "quotaWarning",
-        "archiveEnabled",
-        "archiveStatus",
-        "archiveBytes",
-        "archiveMaxBytes",
-        "archiveCount",
-        "archiveWarning",
-        "gapCount",
-        "lastWriteMs",
-        "latestSealedMs",
-        "queueDropped",
-    )
-    try:
-        status = recorder.status()
-        return {k: status[k] for k in keys if k in status}
-    except Exception:
-        return {"status": "error"}
 
 
 class _LiveBundleResponse(FileResponse):
@@ -128,7 +85,6 @@ def _apply_pacing(env):
 def create_app(data_dir=None, public_data=True, test_clock=None):
     root = Path(data_dir or os.getenv("PM_DATA_DIR", "runtime"))
     backtests = BacktestService(root)
-    recorder = _test_capture(root, public_data)
     _apply_pacing(os.environ)
     password = os.getenv("PM_UI_PASSWORD", "")
     allowed = set(os.getenv("PM_ALLOWED_HOSTS", "localhost,127.0.0.1,::1,testserver").split(","))
@@ -161,12 +117,10 @@ def create_app(data_dir=None, public_data=True, test_clock=None):
     retention_task = None
     retention = {}
 
-    def new_service(runtime, hub, account_id):
+    def new_service(runtime, hub):
         if runtime.mode == "TEST" and public_data:
             runtime.depth_observer = DepthObserver(runtime.store.generation)
             runtime.quote_counts = {}
-        if recorder is not None and runtime.mode == "TEST" and account_id == 1:
-            return MarketService(runtime, hub=hub, capture=recorder)
         return MarketService(runtime, hub=hub)
 
     def new_test_runtime(path):
@@ -352,8 +306,6 @@ def create_app(data_dir=None, public_data=True, test_clock=None):
             control.read_intent()
             test_accounts.require_safe_archives()
             await storage_guard.start()
-            if recorder is not None:
-                recorder.start()
             from .live_backup import cleanup_stale_live_scratch
 
             cleanup_stale_live_scratch(root / "LIVE")
@@ -410,15 +362,9 @@ def create_app(data_dir=None, public_data=True, test_clock=None):
                         lifecycle.close_cold_views()
                     finally:
                         try:
-                            if recorder is not None:
-                                await recorder.close()
-                        except Exception:
-                            LOG.exception("Could not close the TEST recorder")
+                            await storage_guard.close()
                         finally:
-                            try:
-                                await storage_guard.close()
-                            finally:
-                                lock.close()
+                            lock.close()
 
             # Retain process ownership until every private worker and component
             # has finished, even if lifespan itself is cancelled repeatedly.
@@ -434,7 +380,6 @@ def create_app(data_dir=None, public_data=True, test_clock=None):
     app.state.test_services = test_accounts.services
     app.state.test_samplers = test_accounts.samplers
     app.state.storage_guard = storage_guard
-    app.state.test_capture = recorder
     app.state.maintain_public_metadata_once = maintain_public_metadata_once
 
     install_security(
@@ -690,8 +635,6 @@ def create_app(data_dir=None, public_data=True, test_clock=None):
             data["liveStrategyStatus"] = live_status
             data["storage"] = storage_view()
             if context is not None:
-                if recorder is not None and number == 1:
-                    data["capture"] = capture_summary(recorder)
                 # Only this TEST account is being displayed. Discovery still
                 # belongs to its shared source; settlement remains per account.
                 data["serviceFreshness"] = {
@@ -879,8 +822,6 @@ def create_app(data_dir=None, public_data=True, test_clock=None):
             "marketData": market_data,
             "serviceFreshness": freshness,
         }
-        if recorder is not None:
-            body["capture"] = capture_summary(recorder)
         if active_test_account is not None:
             body.update(
                 activeTestAccountId=active_test_account,
@@ -1492,7 +1433,6 @@ def create_app(data_dir=None, public_data=True, test_clock=None):
         }
 
     app.include_router(backtest_router(backtests, backtest_defaults))
-    app.include_router(capture_router(recorder))
     app.mount("/", StaticFiles(directory=Path(__file__).parent / "web", html=True), name="web")
     return app
 

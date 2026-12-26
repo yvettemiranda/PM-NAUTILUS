@@ -1,7 +1,6 @@
 """Authenticated, disk-bounded historical replay jobs outside the strategy process."""
 
 import asyncio
-import gzip
 import json
 import os
 import re
@@ -32,18 +31,13 @@ ROW_ID = re.compile(r"[0-9a-f]{32}")
 
 
 def dataset_info(path, source_id):
-    with path.open("rb") as stream:
-        compressed = stream.read(2) == b"\x1f\x8b"
-        stream.seek(0)
-        if compressed:
-            with gzip.GzipFile(fileobj=stream) as decoded:
-                line = decoded.readline(MAX_HEADER + 1)
-        else:
-            line = stream.readline(MAX_HEADER + 1)
+    from .backtest_engine import open_replay_input, validate_header
+
+    with open_replay_input(path) as stream:
+        line = stream.readline(MAX_HEADER + 1)
     if not line or len(line) > MAX_HEADER:
         raise ValueError("行情包缺少有效的文件头")
     obj = json.loads(line)
-    from .backtest_engine import validate_header
 
     if not isinstance(obj, dict):
         raise ValueError("行情包缺少有效的文件头")
@@ -176,9 +170,14 @@ class BacktestService:
         return pending.received
 
     def finish_upload(self, key):
+        from .backtest_engine import UnsupportedReplayFormat
+
         pending = self.get_upload(key)
         try:
             info = dataset_info(pending.path, key)
+        except UnsupportedReplayFormat as exc:
+            self.drop_upload(key)
+            raise HTTPException(400, str(exc)) from None
         except (ValueError, KeyError, OSError, EOFError, RecursionError, zlib.error):
             self.drop_upload(key)
             raise HTTPException(400, "请按文档准备 NDJSON 或 gzip 压缩的 NDJSON 行情包") from None

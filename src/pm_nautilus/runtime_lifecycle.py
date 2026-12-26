@@ -88,7 +88,7 @@ class RuntimeLifecycle:
         if context is None or account_id == 1:
             self.control.runtimes[mode] = runtime
         self.control.bind_start_guard(runtime, mode, account_id)
-        service = self.new_service(runtime, self.hub, account_id)
+        service = self.new_service(runtime, self.hub)
         if context is not None:
             context.service = service
             self.accounts.services[account_id] = service

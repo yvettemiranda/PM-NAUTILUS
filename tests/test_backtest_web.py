@@ -82,3 +82,18 @@ def test_malformed_package_is_not_published(tmp_path):
         response = c.put("/api/backtest/datasets", content=json.dumps(bad_header), headers=headers)
         assert response.status_code == 400
         assert c.get("/api/backtest/datasets").json()["datasets"] == []
+
+
+@pytest.mark.parametrize("segmented", [False, True])
+def test_legacy_upload_reports_unsupported_format_and_discards_temporary_file(tmp_path, segmented):
+    with TestClient(create_app(tmp_path, public_data=False), base_url="http://localhost") as c:
+        headers = {"x-pm-csrf": c.get("/api/backtest/datasets").headers["x-pm-csrf"]}
+        header = json.loads(SAMPLE.read_bytes().splitlines()[0])
+        if segmented:
+            content = gzip.compress(json.dumps({"type": "capture_segment", "version": 1}).encode())
+        else:
+            content = json.dumps(header | {"captureScope": {}}).encode()
+        response = c.put("/api/backtest/datasets", content=content, headers=headers)
+        assert response.status_code == 400
+        assert "不支持旧版 TEST" in response.json()["detail"]
+        assert not list((tmp_path / "backtest" / "datasets").iterdir())

@@ -21,8 +21,7 @@ def main():
     ):
         os.environ[name] = "1"
     try:
-        from .backtest_engine import run_backtest
-        from .capture_replay import open_replay_input
+        from .backtest_engine import open_replay_input, run_backtest
 
         args = json.loads(request.read_text(encoding="utf-8"))
         with open_replay_input(source) as stream:

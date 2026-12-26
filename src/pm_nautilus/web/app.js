@@ -1239,6 +1239,8 @@ function renderMarketDiagnostics(dashboard) {
   const f = d.streams?.feed || {};
   const timing = d.streams?.timing;
   const gaps = d.heldBookGaps;
+  const p99 = upper => upper == null ? "暂无样本" : "≤ " + upper + " 毫秒";
+  const perHour = (total, seconds) => ((total || 0) * 3600 / seconds).toFixed(2);
   const lastTimeout = (d.streams?.groups || []).reduce((last, group) => {
     const current = group.lastKeepaliveTimeout;
     return current?.at && (!last || current.at > last.at) ? current : last;
@@ -1255,6 +1257,9 @@ function renderMarketDiagnostics(dashboard) {
     f.scanYieldPages > 0 && `扫描等待行情处理 ${formatCount(f.scanYieldPages)} 页 · 累计 ${formatCount(f.scanYieldMs)} 毫秒`,
     f.scanHeartbeatWaits > 0 && `扫描等待心跳回复 ${formatCount(f.scanHeartbeatWaits)} 次 · 累计 ${formatCount(f.scanHeartbeatMs)} 毫秒`,
     timing && `行情处理最长 ${formatCount(timing.maxFrameMs)} 毫秒 · 耗时至少 100 毫秒 ${formatCount(timing.framesAtLeast100ms)} / ${formatCount(timing.frames)} 帧 · 心跳发送最大延迟 ${formatCount(timing.maxPingDelayMs)} 毫秒`,
+    timing?.groupSeconds > 0 && `每组每小时 · 连接重试 ${perHour(f.reconnects, timing.groupSeconds)} 次 · 协议心跳超时 ${perHour(f.keepaliveTimeouts, timing.groupSeconds)} 次 · 累计 ${(timing.groupSeconds / 3600).toFixed(2)} 组小时`,
+    timing?.scanFrames != null && `行情处理 P99 · 扫描期间 ${p99(timing.scanP99UpperMs)}（${formatCount(timing.scanFrames)} 帧） · 其余时间 ${p99(timing.regularP99UpperMs)}（${formatCount(timing.frames - timing.scanFrames)} 帧）`,
+    gaps?.heldSeconds > 0 && `每仓每小时中断 ${perHour(gaps.missingSeconds, gaps.heldSeconds)} 秒 · 累计中断 ${gaps.missingSeconds.toFixed(2)} 仓秒 · 恢复 P99 ${p99(gaps.p99RestoredUpperMs)}`,
     gaps && `持仓盘口中断后恢复 ${formatCount(gaps.restored)} 次 · 最长 ${formatCount(gaps.maxRestoredMs)} 毫秒 · 等待恢复 ${formatCount(gaps.waiting)} 个${gaps.waiting ? "（最长已等 " + formatCount(gaps.oldestWaitingMs) + " 毫秒）" : ""}`,
     `新市场通知 ${formatCount(f.newMarketHints)} · 结算通知 ${formatCount(f.resolvedHints)}`,
     d.settlementError && "最近一次结算核验未完成，等待重查",

@@ -24,8 +24,10 @@ def without_update_time(data):
 @pytest.mark.parametrize("direction", ["ASC", "DESC"])
 @pytest.mark.parametrize("limit", [0, 2, 20])
 def test_compact_diagnostics_preserves_rows_money_counts_sort_and_errors(
-    tmp_path, mode, direction, limit
+    tmp_path, mode, direction, limit, monkeypatch
 ):
+    # Full and compact views must measure the same elapsed holding time.
+    monkeypatch.setattr("pm_nautilus.market_timing.monotonic", lambda: 100.0)
     runtime, _, first = setup(tmp_path)
     try:
         runtime.book("1", [(15_000, 100_000_000)], [(20_000, 50_000_000)])

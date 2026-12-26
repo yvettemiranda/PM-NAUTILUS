@@ -96,7 +96,7 @@ class MarketFeed:
             book._feed_retired_epochs = (previous[0], *book._feed_retired_epochs[:3])
         book._feed_cursor = cursor
 
-    def _invalidate(self, runtime, tid, reason, floor=None):
+    def _invalidate(self, runtime, tid, reason, ts, floor=None):
         self.counts[reason] += 1
         # While awaiting a book, the cursor is the highest observed sequence,
         # including the change that exposed the gap. No delta is applied.
@@ -107,19 +107,43 @@ class MarketFeed:
         runtime.disconnect([tid])  # invalidates all account copies before any evaluation
         book._feed_cursor, book._feed_retired_epochs = cursor, retired
         book._feed_resync = True
+        book._feed_recovery_at = max(book.timestamp, ts)
+        # A recovery can finish and a second gap open inside a single frame.
+        # A completed write for the first gap must never authorize the second.
+        book._feed_pending_request = object()
+
+    @staticmethod
+    def resync_sent(runtime, ids):
+        """Allow a fresh unsequenced baseline after the subscription write."""
+        for tid in ids:
+            book = runtime.books.get(tid)
+            if book is not None and book._feed_resync:
+                book._feed_pending_request = None
 
     def snapshot(self, runtime, tid, msg, ts):
         book = runtime.books[tid]
         cursor = self._cursor(msg, snapshot=True)
         if cursor is False:
             if not book._feed_resync:
-                self._invalidate(runtime, tid, "invalidSequence")
+                self._invalidate(runtime, tid, "invalidSequence", ts)
                 return {tid}
             return None
         previous = book._feed_cursor
-        if cursor and (
+        if cursor is None:
+            # An unsolicited cache entry cannot replace a sequenced stream.
+            # Only a new subscription can establish a legacy baseline again.
+            if (book.ready and previous) or (
+                book._feed_resync
+                and (book._feed_pending_request is not None or ts < book._feed_recovery_at)
+            ):
+                self.counts["staleBooks"] += 1
+                return None
+        elif (
             cursor[0] in book._feed_retired_epochs
             or (previous and previous[0] == cursor[0] and cursor[1] < previous[1])
+            # An equal sequence can fill a missing baseline, but it cannot
+            # prove that an older snapshot supersedes an already healthy book.
+            or (book.ready and cursor == previous and ts < book.timestamp)
         ):
             self.counts["staleBooks"] += 1
             return None
@@ -127,15 +151,17 @@ class MarketFeed:
             self.counts["sequencedBooks"] += 1
         if book._feed_resync:
             self.counts["recoveredBooks"] += 1
+            book._feed_pending_request = None
+            book._feed_recovery_at = 0
         self._set_cursor(book, cursor)
         book._feed_resync = False
         # NEX orders by sequence. Keep the local timestamp monotone across
         # publisher clock skew, without weakening the pre-NEX timestamp gate.
-        if book.ready and (cursor or previous) and ts < book.timestamp:
+        if book.ready and cursor and ts < book.timestamp:
             return msg | {"timestamp": book.timestamp // 1_000_000}
         return msg
 
-    def changes(self, runtime, allowed, msg):
+    def changes(self, runtime, allowed, msg, ts):
         """Preflight the entire frame. Never publish a prefix for a gapped asset."""
         changes = msg.get("price_changes", [])
         kept = None
@@ -154,12 +180,15 @@ class MarketFeed:
                 if new and new[0] in book._feed_retired_epochs:
                     self.counts["retiredDeltas"] += 1
                 elif book._feed_resync:
-                    if (
+                    if new is None and change.get("side") in ("BUY", "SELL"):
+                        book._feed_recovery_at = max(book._feed_recovery_at, ts)
+                    elif (
                         new
                         and change.get("side") in ("BUY", "SELL")
                         and (old is None or new[0] != old[0] or new[1] > old[1])
                     ):
                         self._set_cursor(book, new)
+                        book._feed_recovery_at = max(book._feed_recovery_at, ts)
                         self.counts["resyncFloorAdvances"] += 1
                 elif new is False or (new and change.get("side") not in ("BUY", "SELL")):
                     reason = "invalidSequence"
@@ -182,7 +211,7 @@ class MarketFeed:
                 kept = list(changes[:i])
             if reason:
                 floor = new if reason in ("sequenceGaps", "epochChanges") else None
-                self._invalidate(runtime, tid, reason, floor)
+                self._invalidate(runtime, tid, reason, ts, floor)
                 if resync is None:
                     resync = set()
                 resync.add(tid)

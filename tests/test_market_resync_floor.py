@@ -105,7 +105,8 @@ def test_cached_snapshot_allows_return_to_original_epoch_then_real_transition(fe
     assert not book.ready
     # A cached snapshot cannot say which publisher is current. Even a
     # previously retired epoch can establish the next valid baseline.
-    deliver(public_book(token))
+    source.feed.resync_sent(source.runtime, {"1"})
+    deliver(public_book(token, timestamp=1010))
     assert deliver(update(level(7, 45, epoch="a"))) is None
     assert book.ready and book.bid.external == {15_000: 45_000_000}
     assert source.runtime.books["1"]._feed_cursor == ("a", 7)
@@ -132,8 +133,44 @@ def test_malformed_repeats_and_cached_unsequenced_subscription_snapshot(feed):
     assert not runtime.books["1"].ready
     # A cached subscription snapshot may omit both cursor fields. The first
     # valid positive sequence establishes a new baseline, without a gap.
-    deliver(public_book(token))
+    source.feed.resync_sent(source.runtime, {"1"})
+    deliver(public_book(token, timestamp=1010))
     assert deliver(update(level(2, 73))) is None
     assert runtime.books["1"].ready and runtime.books["1"].bid.external == {15_000: 73_000_000}
     assert source.feed.counts["sequenceGaps"] == source.feed.counts["recoveredBooks"] == 1
     assert source.feed.counts["invalidSequence"] == 0
+
+
+@pytest.mark.parametrize("offset", [-600_000, -11, 0, 1])
+def test_uncorrelated_book_never_erases_an_active_sequence(feed, offset):
+    runtime, token, source, deliver = feed
+    ts = 2_000_000
+    deliver(public_book(token, timestamp=ts, ask="0.08") | {"epoch": "x", "seq": 100})
+    book = runtime.books["1"]
+    player = source.runtime.books["1"]
+    before = (book.revision, book.timestamp, dict(book.ask.external), player._feed_cursor)
+    deliver(public_book(token, timestamp=ts + offset))
+    assert before == (book.revision, book.timestamp, book.ask.external, player._feed_cursor)
+    assert deliver(update(level(120, 3, epoch="x"), at=ts + 40)) == {"1"}
+    assert not book.ready
+    # A same-socket cached book before resubscription is not a response.
+    deliver(public_book(token, timestamp=ts + 45))
+    assert not book.ready
+    source.feed.resync_sent(source.runtime, {"1"})
+    deliver(public_book(token, timestamp=ts + 39))
+    assert not book.ready
+    deliver(public_book(token, timestamp=ts + 45) | {"epoch": "x", "seq": 119})
+    assert not book.ready
+    deliver(public_book(token, timestamp=ts + 46) | {"epoch": "x", "seq": 120})
+    assert book.ready and player._feed_cursor == ("x", 120)
+
+
+def test_valid_contiguous_changes_survive_a_cached_book(feed):
+    runtime, token, source, deliver = feed
+    deliver(public_book(token, timestamp=1000, ask="0.08") | {"epoch": "a", "seq": 100})
+    deliver(public_book(token, timestamp=999))
+    assert deliver(update(level(101, 12), at=998)) is None
+    book = runtime.books["1"]
+    assert book.ready and book.ask.external == {80_000: 100_000_000}
+    assert book.bid.external == {15_000: 12_000_000}
+    assert source.runtime.books["1"]._feed_cursor == ("a", 101)

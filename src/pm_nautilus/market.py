@@ -1062,7 +1062,7 @@ class MarketService:
         if kind == "price_change":
             resync = None
             if self.hub is None:
-                msg, resync = self.feed.changes(r, allowed, msg)
+                msg, resync = self.feed.changes(r, allowed, msg, ts)
                 if _prepared is not None and _prepared.raw is not msg:
                     _prepared = None
             for index, change in enumerate(msg.get("price_changes", [])):
@@ -1315,6 +1315,11 @@ class MarketService:
             # Bound time holding the hub-wide lock. On a blocked send the
             # socket owner invalidates this group and reopens the connection.
             requested = set(ids)
+            pending = {
+                tid: request
+                for tid in requested
+                if (request := self.runtime.books[tid]._feed_pending_request) is not None
+            }
             await SubscriptionUpdate(requested, requested).send(ws, SUBSCRIPTION_SEND_TIMEOUT)
             if gaps:
                 self.feed.counts["resyncRequests"] += gaps
@@ -1323,6 +1328,7 @@ class MarketService:
             if retries or len(ids) > gaps:
                 entry = self.streams[group]
                 entry["snapshotRetries"] = entry.get("snapshotRetries", 0) + 1
+            return pending
 
     async def _refresh_tick_subscription(self, ws, group, tid):
         # Tick changes are control messages. They still act immediately,
@@ -1355,6 +1361,7 @@ class MarketService:
     async def socket(self, group):
         r = self.runtime
         backoff = 1
+        observation = self.feed.timing.start_group()
         try:
             while not self.closed:
                 r.disconnect(self.subscription_ids(group))
@@ -1417,9 +1424,13 @@ class MarketService:
                 # A successful handshake alone is not proof of recovery.
                 # Spread simultaneous retries across groups after an outage.
                 self.feed.counts["reconnects"] += 1
+                if group in self.streams:
+                    entry = self.streams[group]
+                    entry["reconnects"] = entry.get("reconnects", 0) + 1
                 await asyncio.sleep(random.uniform(backoff * 0.75, backoff))
                 backoff = min(backoff * 2, 30)
         finally:
+            self.feed.timing.stop_group(observation)
             self.socket_closed(group)
             r.disconnect(self.subscription_ids(group))
             if group in self.streams:
@@ -2016,7 +2027,7 @@ class PublicMarketHub(MarketService):
                 return
             self._availability_timestamp_floor.pop(tid, None)
         elif kind == "price_change":
-            filtered, resync = self.feed.changes(self.runtime, allowed, msg)
+            filtered, resync = self.feed.changes(self.runtime, allowed, msg, ts)
             if filtered is not msg:
                 msg, _prepared = filtered, None
             for index, change in enumerate(msg.get("price_changes", [])):

@@ -66,3 +66,21 @@ test('heartbeat diagnostics select the latest active group and account for missi
   assert.match(text, /等待心跳回复 2 次.*累计 1,?250 毫秒/);
   assert.doesNotMatch(text,/暂停读取 123/);
 });
+
+test('connection hours, scan latency and outstanding quote loss use distinct denominators', () => {
+  const {context, element} = pageHarness();
+  const diagnostics = {
+    byProtocol: {},
+    streams: {
+      feed: {reconnects: 6, keepaliveTimeouts: 2},
+      timing: {frames: 200, scanFrames: 0, groupSeconds: 7200, regularP99UpperMs: 0.4}
+    },
+    heldBookGaps: {heldSeconds: 1800, missingSeconds: 3, waiting: 1, oldestWaitingMs: 3000}
+  };
+  context.renderMarketDiagnostics({executionMode:'TEST',marketScan:{diagnostics}});
+  const text=element('#protocol-feed').textContent;
+  assert.match(text,/每组每小时.*重试 3.00 次.*超时 1.00 次/);
+  assert.match(text,/扫描期间 暂无样本.*其余时间 ≤ 0.4 毫秒/);
+  assert.match(text,/每仓每小时中断 6.00 秒.*恢复 P99 暂无样本/);
+  assert.doesNotMatch(text,/NaN|undefined|Infinity/);
+});

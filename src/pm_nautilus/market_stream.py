@@ -8,9 +8,12 @@ Never enqueue decoded depth behind a reconnect or reuse an old membership set.
 import asyncio
 import resource
 import time
+from collections import deque
 from datetime import datetime, timezone
+from math import inf
 
 from websockets.asyncio.client import ClientConnection
+from websockets.frames import OP_BINARY, OP_TEXT, Frame
 from websockets.protocol import State
 
 from .market_recovery import SnapshotRequests
@@ -103,6 +106,14 @@ class MarketConnection(ClientConnection):
     keepalive_observation = None
     discovery_status = None
     _pending_ping = None
+    incoming_messages = 0
+
+    def process_event(self, event):
+        # Count starts, including fragmented messages already in the protocol
+        # buffer. Continuations and protocol control frames don't yield recv().
+        if isinstance(event, Frame) and event.opcode in (OP_TEXT, OP_BINARY):
+            self.incoming_messages += 1
+        super().process_event(event)
 
     def read_paused(self):
         """A closing or unsupported transport cannot establish backpressure."""
@@ -169,6 +180,8 @@ class MarketStream:
         self.recovery = recovery
         self.send_timeout = send_timeout
         self.requests = SnapshotRequests()
+        self._sent_baselines = deque()
+        self._consumed = 0
         self.clock = asyncio.get_running_loop().time
         self.last_pong = self.next_ping = self.clock()
         self.next_recovery = self.next_ping + recovery
@@ -176,6 +189,23 @@ class MarketStream:
 
     def stamp(self, key):
         self.owner.streams[self.group][key] = datetime.now(timezone.utc).isoformat()
+
+    def _empty_periodic_check(self):
+        # A slow write on another socket can hold the shared lock. Only skip
+        # waiting when this group needs no work, checked without yielding.
+        # READY alone isn't sufficient: a book may already be invalidated.
+        owner, group = self.owner, self.group
+        if (
+            not owner.subscription_lock.locked()
+            or self.requests.deadline != inf
+            or group in owner._subscription_retries
+            or owner.sockets.get(group) is not self.ws
+            or owner.streams.get(group, {}).get("state") != "READY"
+        ):
+            return False
+        members = owner.subscription_members(group)
+        books = owner.runtime.books
+        return bool(members) and all(tid in books and books[tid].ready for tid in members)
 
     async def maintain(self):
         now = self.clock()
@@ -190,7 +220,13 @@ class MarketStream:
             self.next_ping = self.clock() + self.heartbeat
         periodic = now >= self.next_recovery
         if periodic or now >= self.requests.deadline:
-            await self.owner._request_snapshots(self.ws, self.group, self.requests, periodic)
+            if periodic and self._empty_periodic_check():
+                self.next_recovery = self.clock() + self.recovery
+                return
+            sent = await self.owner._request_snapshots(self.ws, self.group, self.requests, periodic)
+            if sent:
+                barrier = self.ws.incoming_messages if isinstance(self.ws, MarketConnection) else 0
+                self._sent_baselines.append((barrier, sent))
             if periodic:
                 self.next_recovery = self.clock() + self.recovery
 
@@ -209,12 +245,27 @@ class MarketStream:
             await owner.recover_consumer_baselines(group, ws)
             owner.refresh_stream_readiness(group)
             await self.maintain()
+            # A send cannot have produced this frame's suffix or another
+            # message already buffered at write completion. Each batch has
+            # its own boundary so later requests cannot postpone earlier ones.
+            while self._sent_baselines and self._sent_baselines[0][0] <= self._consumed:
+                _, sent = self._sent_baselines.popleft()
+                owner.feed.resync_sent(
+                    owner.runtime,
+                    (
+                        tid
+                        for tid, request in sent.items()
+                        if (book := owner.runtime.books.get(tid)) is not None
+                        and book._feed_pending_request is request
+                    ),
+                )
             deadline = min(self.next_ping, self.next_recovery, self.requests.deadline)
             try:
                 async with asyncio.timeout_at(deadline):
                     raw = await ws.recv()
             except TimeoutError:
                 continue
+            self._consumed += 1
             # recv() can still yield queued frames after transport loss.
             if isinstance(ws, MarketConnection) and ws.state is not State.OPEN:
                 await ws.reject_buffered()
@@ -230,6 +281,7 @@ class MarketStream:
                 continue
 
             # Finish decoding the complete frame before delivering any prefix.
+            scanning = bool(getattr(owner, "scan_status", {}).get("scanning"))
             messages = self.decode(raw)
             del raw
             if not isinstance(messages, list):
@@ -252,7 +304,7 @@ class MarketStream:
                 changed = owner.message(messages[index], allowed)
                 messages[index] = None
                 if index + 1 == len(messages):
-                    self.timing.processed(self.clock() - received)
+                    self.timing.processed(self.clock() - received, scanning=scanning)
                 if changed is not None:
                     await self.changed(changed)
                 await asyncio.sleep(0)

@@ -139,6 +139,7 @@ def test_broken_delta_blocks_simulated_execution(tmp_path, bad, counter):
         service.message(update(level(3, 80)), allowed)
         assert not runtime.books["1"].ready
         assert not runtime.store.intents() and service.feed.counts[counter] == 1
+        service.feed.resync_sent(runtime, {"1"})
         service.message(public_book(token, timestamp=1011), allowed)
         assert runtime.books["1"].ready and runtime.store.intents()
     finally:
@@ -163,7 +164,15 @@ def test_clock_skew_new_epoch_cached_snapshot_and_disconnect(tmp_path):
         service.message(update(level(1, 77, epoch="b")), allowed)
         assert book.bid.external == {15_000: 77_000_000}
         service.message(public_book(token, timestamp=999), allowed)
-        service.message(update(level(None, 10, epoch=None), at=1020), allowed)
+        # A publisher transition cannot be inferred from an unsolicited
+        # snapshot. A legacy delta now requires an explicit fresh baseline.
+        assert book.ready and book._feed_cursor == ("b", 1)
+        assert book.bid.external == {15_000: 77_000_000}
+        assert service.message(update(level(None, 10, epoch=None), at=1020), allowed) == {"1"}
+        assert not book.ready
+        service.feed.resync_sent(runtime, {"1"})
+        service.message(public_book(token, timestamp=1020), allowed)
+        service.message(update(level(None, 10, epoch=None), at=1021), allowed)
         assert book.ready and book.bid.external == {15_000: 10_000_000}
         service.message(update(level(500, 20), at=1030), allowed)
         runtime.disconnect(["1"])

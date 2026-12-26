@@ -167,6 +167,8 @@ class Runtime:
         self._cycle_by_token = {
             cycle["token_id"]: key for key, cycle in self.business["cycles"].items()
         }
+        for cycle in self.business["cycles"].values():
+            self.held_book_gaps.position(cycle["token_id"], cycle["quantity"] > 0)
         self._cycle_scope_keys = {}
         self.instrument_tokens = {}
         self.dirty = set()
@@ -735,6 +737,7 @@ class Runtime:
             self.store.save_business_event(self.business, key, t.condition_id)
         if key in self.business["cycles"]:
             self._cycle_by_token[t.token_id] = key
+            self.held_book_gaps.position(t.token_id, self.business["cycles"][key]["quantity"] > 0)
             self._remember_cycle_scope(t, key)
         elif self._cycle_by_token.get(t.token_id) == key:
             del self._cycle_by_token[t.token_id]

@@ -21,6 +21,10 @@ def test_stream_timing_extrema_and_threshold():
         "framesAtLeast100ms": 2,
         "maxFrameMs": 305,
         "maxPingDelayMs": 502,
+        "groupSeconds": 0,
+        "scanFrames": 0,
+        "scanP99UpperMs": None,
+        "regularP99UpperMs": 400,
     }
 
 
@@ -70,6 +74,7 @@ def test_only_new_held_book_baseline_completes_gap(tmp_path, monkeypatch):
         service.message(update(level(43, 20)), {"1"})
         service.message(public_book(token, timestamp=1011) | {"epoch": "a", "seq": 39}, {"1"})
         assert gaps.snapshot()["oldestWaitingMs"] == 1000
+        service.feed.resync_sent(runtime, {"1"})
         now = 1.5
         service.message(public_book(token, timestamp=1012, quantity="50"), {"1"})
         assert gaps.snapshot() == {
@@ -77,6 +82,9 @@ def test_only_new_held_book_baseline_completes_gap(tmp_path, monkeypatch):
             "oldestWaitingMs": 0,
             "restored": 1,
             "maxRestoredMs": 1500,
+            "p99RestoredUpperMs": 2000,
+            "heldSeconds": 1.5,
+            "missingSeconds": 1.5,
         }
         assert runtime.store.db.total_changes == changes
         runtime.disconnect(["1"])
@@ -97,3 +105,52 @@ def test_only_new_held_book_baseline_completes_gap(tmp_path, monkeypatch):
     finally:
         asyncio.run(service.close())
         runtime.close()
+
+
+def test_group_denominator_and_bounded_scan_latency(monkeypatch):
+    now = 0
+    monkeypatch.setattr("pm_nautilus.market_timing.monotonic", lambda: now)
+    t = StreamTiming()
+    a = t.start_group()
+    now = 10
+    b = t.start_group()
+    for _ in range(99):
+        t.processed(0.001, scanning=True)
+    t.processed(4, scanning=True)
+    t.processed(0.005)
+    now = 20
+    t.stop_group(a)
+    now = 30
+    d = t.snapshot()
+    assert d["groupSeconds"] == 40
+    assert d["scanFrames"] == 100
+    assert d["scanP99UpperMs"] == 1 and d["regularP99UpperMs"] == 5
+    t.stop_group(b)
+    now += 5
+    assert t.snapshot()["groupSeconds"] == 40
+
+
+def test_position_time_includes_open_and_abandoned_gaps_once(monkeypatch):
+    from pm_nautilus.market_timing import HeldBookGaps
+
+    now = 0
+    monkeypatch.setattr("pm_nautilus.market_timing.monotonic", lambda: now)
+    gaps = HeldBookGaps()
+    gaps.position("a", True)
+    gaps.position("b", True)
+    gaps.lost("not-held")
+    now = 1
+    gaps.lost("a")
+    now = 2
+    gaps.lost("a")
+    gaps.lost("b")
+    now = 3
+    assert gaps.snapshot()["missingSeconds"] == 3
+    gaps.release("a")
+    now = 4
+    gaps.ready("b")
+    now = 5
+    stats = gaps.snapshot()
+    assert stats["heldSeconds"] == 8
+    assert stats["missingSeconds"] == 4
+    assert stats["restored"] == 1 and stats["waiting"] == 0

@@ -81,7 +81,7 @@ def token_view(r, t):
     }
 
 
-def portfolio_view(r, position_limit=None, *, protocols=None):
+def portfolio_view(r, position_limit=None, *, protocols=None, unpriced=None):
     positions = []
     valued_rows = []
     unvalued_rows = []
@@ -130,6 +130,18 @@ def portfolio_view(r, position_limit=None, *, protocols=None):
             sellable = c["quantity"] - remaining
         if value is None:
             unpriced_costs += c["cost"]
+            if unpriced is not None:
+                # Observe the same decision as valuation, including hidden positions.
+                # A complete book with no bids has value zero and never reaches here.
+                if unavailable:
+                    reason = "UNAVAILABLE"
+                elif t.token_id in getattr(r, "market_recovering", set()):
+                    reason = "RECOVERING"
+                elif not book.ready:
+                    reason = "NOT_READY"
+                else:
+                    reason = "CROSSED"
+                unpriced.append((reason, t.market_id))
         else:
             known_costs += c["cost"]
         if protocols is not None:
@@ -366,6 +378,9 @@ def dashboard(
         "eventCount": scan.get("eventCountScanned", 0),
         "streams": service.stream_diagnostics() if service else None,
     }
+    gamma = getattr(service, "gamma", None)
+    if gamma is not None:
+        diagnostics["gammaHttp"] = gamma.diagnostics()
     gaps = getattr(r, "held_book_gaps", None)
     if gaps is not None:
         diagnostics["heldBookGaps"] = gaps.snapshot()

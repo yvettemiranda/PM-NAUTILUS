@@ -13,7 +13,6 @@ from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from email.utils import parsedate_to_datetime
 
 import httpx
 import msgspec
@@ -22,6 +21,7 @@ from websockets.exceptions import ConnectionClosed
 
 from .config import SCALE, micros
 from .books import Book
+from .gamma_http import GammaHttp, retry_after_seconds
 from .rules import Token, Fees, SUPPORTED_CLOB_TICKS
 from .market_availability import (
     market_assets,
@@ -319,6 +319,7 @@ class MarketService:
         self.http = (
             hub.http if hub is not None else httpx.AsyncClient(timeout=30, transport=transport)
         )
+        self.gamma = hub.gamma if hub is not None else GammaHttp()
         self.tasks = {}
         self.streams = {}
         self.feed = MarketFeed()
@@ -420,7 +421,18 @@ class MarketService:
             self.runtime.store.put("scan", self.scan_status)
 
     async def get(self, url, **params):
+        source = None
+        if url == EVENTS_KEYSET:
+            source = "discovery"
+        elif str(url).startswith(f"{GAMMA}/markets/"):
+            source = "settlement"
+        elif str(url).startswith(f"{GAMMA}/tags/"):
+            source = "categories"
+        if source:
+            await self.gamma.acquire()
         response = await self.http.get(url, params=params)
+        if source:
+            self.gamma.observe(source, response)
         response.raise_for_status()
         if url == EVENTS_KEYSET:
             # Discovery pages can be several MiB after decompression. Decode
@@ -463,19 +475,8 @@ class MarketService:
                     raise
                 delay = 0.5 * 2**attempt
                 if response is not None:
-                    value = response.headers.get("Retry-After", "")
-                    try:
-                        retry_after = float(value)
-                    except ValueError:
-                        try:
-                            retry_after = (
-                                parsedate_to_datetime(value) - datetime.now(timezone.utc)
-                            ).total_seconds()
-                        except (ValueError, TypeError, OverflowError):
-                            retry_after = 0
                     delay = max(
-                        delay,
-                        min(max(0, retry_after), DISCOVERY_RETRY_AFTER_CAP_SECONDS),
+                        delay, min(retry_after_seconds(response), DISCOVERY_RETRY_AFTER_CAP_SECONDS)
                     )
                 delay += random.uniform(0, 0.25)
                 if delay >= deadline - loop.time():

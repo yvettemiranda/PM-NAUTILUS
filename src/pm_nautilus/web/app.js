@@ -1226,8 +1226,20 @@ function renderMarketDiagnostics(dashboard) {
   const directory = counts
     ? `上次全量收录 V1 ${formatCount(counts.ACCEPTED_V1)} · V2 ${formatCount(counts.ACCEPTED_V2)}`
     : "等待完整目录";
-  summary.textContent = d.settlementError ? `${directory} · 结算待核查` : directory;
-  summary.classList.toggle("has-warning", Boolean(d.settlementError));
+  const http = d.gammaHttp;
+  const alerts = [
+    d.settlementError && "结算待核查",
+    http?.cooldownSeconds > 0 && "接口限流等待中",
+  ].filter(Boolean);
+  summary.textContent = [directory, ...alerts].join(" · ");
+  summary.classList.toggle("has-warning", alerts.length > 0);
+  const source = {discovery:"市场扫描", settlement:"结算查询", categories:"分类查询"};
+  $("#protocol-http").textContent = http ? [
+    `本次运行共 ${formatCount(http.requests)} 次 · HTTP 错误 ${formatCount(http.httpErrors)} 次 · 其中限流 ${formatCount(http.rateLimited)} 次`,
+    `当前每秒上限 ${http.requestsPerSecond} 次 · 累计等待 ${(http.waitMs / 1000).toFixed(1)} 秒`,
+    http.cooldownSeconds > 0 && `限流后还需等待约 ${Math.ceil(http.cooldownSeconds)} 秒`,
+    http.lastErrorAt && `上次错误 ${formatDate(http.lastErrorAt)} · ${source[http.lastErrorSource] || "公开接口"} · HTTP ${http.lastHttpStatus}`,
+  ].filter(Boolean).join("\n") : "暂无请求统计";
   const reasons = (items) => Object.entries(items ?? {})
     .filter(([key, count]) => !key.startsWith("ACCEPTED_") && count > 0)
     .sort((a, b) => b[1] - a[1])
@@ -1266,7 +1278,7 @@ function renderMarketDiagnostics(dashboard) {
     timing?.scanFrames != null && `行情处理 P99 · 扫描期间 ${p99(timing.scanP99UpperMs)}（${formatCount(timing.scanFrames)} 帧） · 其余时间 ${p99(timing.regularP99UpperMs)}（${formatCount(timing.frames - timing.scanFrames)} 帧）`,
     gaps?.heldSeconds > 0 && `每仓每小时中断 ${perHour(gaps.missingSeconds, gaps.heldSeconds)} 秒 · 累计中断 ${gaps.missingSeconds.toFixed(2)} 仓秒 · 恢复 P99 ${p99(gaps.p99RestoredUpperMs)}`,
     gaps && `持仓盘口中断后恢复 ${formatCount(gaps.restored)} 次 · 最长 ${formatCount(gaps.maxRestoredMs)} 毫秒 · 等待恢复 ${formatCount(gaps.waiting)} 个${gaps.waiting ? "（最长已等 " + formatCount(gaps.oldestWaitingMs) + " 毫秒）" : ""}`,
-    `新市场通知 ${formatCount(f.newMarketHints)} · 结算通知 ${formatCount(f.resolvedHints)}`,
+    `新市场通知 ${formatCount(f.newMarketHints)} · 结算通知 ${formatCount(f.resolvedHints)} · 收到通知后扫描 ${formatCount(f.hintScans)} 次`,
     d.settlementError && "最近一次结算核验未完成，等待重查",
   ].filter(Boolean).join("\n");
   const obs = d.depthObservation;
@@ -2038,16 +2050,67 @@ function moveCurve(days) {
   drawCurve();
 }
 
+// A TEST estimate is its own marker. Never pass it into curveSegments,
+// overwrite the observed point, or carry it into a different account.
+function curvePlot(view) {
+  if (!view) return {segments: [], observed: [], estimates: [], selectable: [], gaps: []};
+  const points = curvePoints();
+  const visible = at => Number.isFinite(at) && at >= view.from && at <= view.to;
+  const segments = curveSegments(curveWindowPoints(points, view));
+  const observed = segments.flat().filter(point => visible(point.at));
+  const gaps = ui.displayMode === "TEST"
+    ? points.filter(point => point.missingCount > 0 && visible(point.gap?.through ?? point.sampledThrough))
+    : [];
+  const estimates = gaps.filter(({gap, sampledThrough}) =>
+    gap && gap.through === sampledThrough && gap.unpricedCount > 0 &&
+    !gap.reasons.some(reason => reason === "FAULT" || reason === "FAILED_CLAIM") &&
+    gap.estimatedPnl != null && gap.estimatedPnl !== "" && Number.isFinite(Number(gap.estimatedPnl))
+  ).map(({gap}) => ({at: gap.through, pnl: gap.estimatedPnl, estimate: true}));
+  const selectable = estimates.length
+    ? [...observed, ...estimates].sort((a, b) => a.at - b.at)
+    : observed;
+  return {segments, observed, estimates, selectable, gaps};
+}
+
+function renderCurveGaps(points) {
+  const labels = {
+    UNAVAILABLE: "市场停用", CROSSED: "盘口倒挂", RECOVERING: "行情恢复中",
+    NOT_READY: "盘口未就绪", FAULT: "账户异常", FAILED_CLAIM: "兑付待核查",
+  };
+  const panel = $("#curve-gaps"), list = $("#curve-gap-list");
+  panel.hidden = !points.length;
+  if (panel.hidden) {
+    panel.open = false;
+    list.textContent = "";
+    return;
+  }
+  const rows = points.slice().reverse().map(({gap, missingCount, sampleCount, sampledFrom, sampledThrough}) => {
+    if (!gap) {
+      return `采样区间 ${formatDate(sampledFrom)} 至 ${formatDate(sampledThrough)}\n${sampleCount} 次采样中缺 ${missingCount} 次，未记录具体原因。`;
+    }
+    const span = gap.from === gap.through ? formatDate(gap.from)
+      : `${formatDate(gap.from)} 至 ${formatDate(gap.through)}`;
+    const causes = gap.reasons.map(reason => labels[reason] || "原因待核查").join("、");
+    return [
+      `${span} · ${causes}`,
+      `本时段 ${sampleCount} 次采样中缺 ${missingCount} 次，最近连续缺 ${gap.count} 次`,
+      gap.unpricedCount > 0 && `末次缺价 ${gap.unpricedCount} 笔 · 成本 ${formatMoney(gap.unpricedCost)}`,
+      gap.marketIds.length && `市场编号（最多 3 个） ${gap.marketIds.join("、")}`,
+      gap.estimatedTotal != null && `按成本暂估净值 ${formatMoney(gap.estimatedTotal)}`,
+    ].filter(Boolean).join("\n");
+  }).join("\n\n");
+  if (list.textContent !== rows) list.textContent = rows;
+}
+
 function drawCurve() {
   ui.curveAccountVisible = ui.displayMode !== "LIVE" || liveAccountVisible();
   const svg = $("#equity-svg"), button = $("#equity-chart"), view = currentCurveWindow();
-  const windowPoints = curveWindowPoints(curvePoints(), view);
-  const segments = curveSegments(windowPoints);
-  const valid = segments.flat().filter(point => point.at >= view.from && point.at <= view.to);
+  const {segments, observed, estimates, selectable, gaps} = curvePlot(view);
+  renderCurveGaps(gaps);
   // The current estimate may include unpriced positions at cost. Only observed
   // samples in the displayed window determine the historical chart's color.
-  const observed = Number(valid.at(-1)?.pnl);
-  svg.dataset.tone = observed > 0 ? "positive" : observed < 0 ? "negative" : "neutral";
+  const lastPnl = Number(observed.at(-1)?.pnl);
+  svg.dataset.tone = lastPnl > 0 ? "positive" : lastPnl < 0 ? "negative" : "neutral";
   const w = Math.max(180, button.getBoundingClientRect().width), h = 200, left = 12, right = 12, top = 16, bottom = 28;
   svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
   svg.replaceChildren();
@@ -2067,16 +2130,17 @@ function drawCurve() {
     point.sampledThrough >= view?.from && point.sampledFrom <= view?.to);
   const notices = [];
   if (ui.performanceError) notices.push("历史更新失败，暂显示上次记录。");
-  if (incomplete) notices.push("部分时段缺少完整估值，曲线显示各时段最后一次有效观测。");
+  if (incomplete) notices.push("部分时段缺少完整估值，曲线仅显示有效观测。");
+  if (estimates.length) notices.push("菱形为缺价仓位按成本暂估的参考点。");
   $("#curve-note").hidden = !notices.length;
   $("#curve-note").textContent = notices.join(" ");
   $("#curve-note").title = ui.performanceError || "";
-  if (!view || !valid.length) {
+  if (!view || !selectable.length) {
     add("text", {x:w/2,y:90,"text-anchor":"middle"}, ui.displayMode === "LIVE" && !liveAccountVisible()
       ? "钱包未就绪，历史暂不可读" : !ui.dashboard ? "读取中…" : view ? "这段时间暂无记录" : "暂无收益记录");
     return;
   }
-  const values = valid.map(point => Number(point.pnl));
+  const values = selectable.map(point => Number(point.pnl));
   const min = Math.min(...values), max = Math.max(...values), pad = Math.max((max-min)*0.18, 0.02);
   const x = at => left + (view.to === view.from ? 0.5 : (at-view.from)/(view.to-view.from)) * (w-left-right);
   const y = value => top + (max+pad-value)/(max-min+2*pad) * (h-top-bottom);
@@ -2088,12 +2152,16 @@ function drawCurve() {
     if (segment.length > 1) add("polyline", {...plot,points:segment.map(point=>`${x(point.at)},${y(Number(point.pnl))}`).join(" "),class:"curve-line"});
     else add("circle", {...plot,cx:x(segment[0].at),cy:y(Number(segment[0].pnl)),r:2,class:"curve-point"});
   }
-  const selected = ui.chartIndex === null ? valid.at(-1) : valid[Math.min(valid.length-1,ui.chartIndex)];
-  add("circle", {...plot,cx:x(selected.at),cy:y(Number(selected.pnl)),r:3.5,class:"curve-point"});
+  const selected = ui.chartIndex === null ? selectable.at(-1) : selectable[Math.min(selectable.length-1,ui.chartIndex)];
+  for (const point of estimates) {
+    const cx = x(point.at), cy = y(Number(point.pnl)), r = point === selected ? 4.5 : 2.5;
+    add("polygon", {points:`${cx},${cy-r} ${cx+r},${cy} ${cx},${cy+r} ${cx-r},${cy}`, class:"curve-estimate"});
+  }
+  if (!selected.estimate) add("circle", {...plot,cx:x(selected.at),cy:y(Number(selected.pnl)),r:3.5,class:"curve-point"});
   if (ui.chartIndex !== null) {
     add("line", {x1:x(selected.at),x2:x(selected.at),y1:top,y2:h-bottom,class:"curve-guide"});
   }
-  $("#curve-status").textContent = `有效观测 ${formatDate(selected.at)} · ${formatMoney(selected.pnl,true)}`;
+  $("#curve-status").textContent = `${selected.estimate ? "成本暂估" : "有效观测"} ${formatDate(selected.at)} · ${formatMoney(selected.pnl,true)}`;
   const dateFormat = new Intl.DateTimeFormat("zh-CN", {month:"2-digit",day:"2-digit",...(ui.curveGranularity === "D" ? {timeZone:"UTC"} : {})});
   add("text", {x:left,y:h-4,"text-anchor":"start"}, dateFormat.format(view.from));
   if (view.to !== view.from) add("text", {x:w-right,y:h-4,"text-anchor":"end"}, dateFormat.format(view.to));
@@ -2103,7 +2171,7 @@ function drawCurve() {
 function selectCurvePoint(clientX) {
   const view = currentCurveWindow();
   if (!view) return;
-  const points = curveSegments(curveWindowPoints(curvePoints(),view)).flat().filter(point=>point.at >= view.from && point.at <= view.to);
+  const points = curvePlot(view).selectable;
   if (!points.length) return;
   const box = $("#equity-chart").getBoundingClientRect();
   const target = view.from + Math.max(0,Math.min(1,(clientX-box.left-12)/Math.max(1,box.width-24))) * (view.to-view.from);
@@ -2157,7 +2225,7 @@ $("#equity-chart").addEventListener("keydown",event=>{
     event.preventDefault();
     const view = currentCurveWindow();
     if (!view) return;
-    const count = curveSegments(curveWindowPoints(curvePoints(),view)).flat().filter(point=>point.at>=view.from && point.at<=view.to).length;
+    const count = curvePlot(view).selectable.length;
     if (!count) return;
     ui.chartIndex = Math.max(0,Math.min(count-1,(ui.chartIndex ?? count-1)+(event.key === "ArrowLeft" ? -1 : 1)));
     drawCurve();

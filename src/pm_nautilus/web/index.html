@@ -6,7 +6,7 @@
     <meta name="color-scheme" content="light" />
     <title>PM-NAUTILUS</title>
     <meta name="description" content="PM-NAUTILUS TEST and LIVE trading account interface." />
-    <link rel="stylesheet" href="/styles.css?v=20261226" />
+    <link rel="stylesheet" href="/styles.css?v=20261231" />
   </head>
   <body>
     <main class="app-shell">
@@ -352,6 +352,10 @@
           </div>
         </div>
         <div id="curve-note" class="field-note" hidden></div>
+        <details id="curve-gaps" hidden>
+          <summary>查看估值缺口</summary>
+          <div id="curve-gap-list" tabindex="0" aria-label="估值缺口记录"></div>
+        </details>
         <div class="equity-money"><div><div class="money-label"><span>总资产估算</span><details class="valuation-flag"><summary title="估值提示，点击查看"><span aria-hidden="true">!</span><span class="sr-only">估值提示</span></summary><p id="valuation-note" class="field-note" hidden></p></details></div><strong id="total-funds">—</strong></div><div><div class="money-label"><span>可用现金</span></div><strong id="available-cash">—</strong></div></div>
         <details id="portfolio-details"><summary>资金明细</summary>
           <section id="portfolio" class="portfolio" aria-label="资金明细">
@@ -424,6 +428,7 @@
             <dt>目录未收录</dt><dd id="protocol-exclusions"></dd>
             <dt>策略初筛未通过</dt><dd id="protocol-filters"></dd>
             <dt>盘口检查</dt><dd id="protocol-quotes"></dd>
+            <dt>公开接口请求</dt><dd id="protocol-http"></dd>
             <dt>行情与结算</dt><dd id="protocol-feed"></dd>
             <dt>模拟成交观察</dt><dd id="protocol-depth"></dd>
           </dl>
@@ -440,6 +445,6 @@
 
       <p id="message" role="status" aria-live="polite"></p>
     </main>
-    <script type="module" src="/app.js?v=2026122603"></script>
+    <script type="module" src="/app.js?v=20261231"></script>
   </body>
 </html>

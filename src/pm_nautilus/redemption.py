@@ -883,6 +883,7 @@ class RedemptionService:
         self.busy = False
         self._query_generation = None
         self._query_health = {}
+        self._limited_round = False
 
     def _publish_query_health(self):
         """Public aggregate observations never contain ownership or RPC details."""
@@ -914,6 +915,7 @@ class RedemptionService:
         if self._query_generation != generation:
             self._query_generation = generation
             self._query_health.clear()
+            self._limited_round = False
         keys = {(token.market_id, token.condition_id) for token in owned}
         self._query_health = {key: row for key, row in self._query_health.items() if key in keys}
         now = datetime.now(timezone.utc).isoformat()
@@ -1181,6 +1183,14 @@ class RedemptionService:
             # market requests are waiting. One consumer preserves account nonce
             # serialization and advances each claim at most once per round.
             enqueue_claims()
+            if self._limited_round:
+                # Resume with the least recently attempted markets. Repeated
+                # throttling must not leave the tail of a large ledger unseen.
+                owned.sort(
+                    key=lambda t: self._query_health[t.market_id, t.condition_id]["lastAttemptAt"]
+                    or ""
+                )
+                self._limited_round = False
             work = [(token, True) for token in owned]
             covered = {(token.market_id, token.condition_id) for token in owned}
             # A cycle may be sold or settled while its public market remains
@@ -1209,6 +1219,8 @@ class RedemptionService:
 
             async def query_resolutions():
                 for token, check_resolution in tokens:
+                    if self._limited_round or r.store.generation != generation:
+                        return
                     # Existing owned-position checks also observe public market
                     # availability. Proven unavailable books use a bounded poll;
                     # normal settlement proof and claim progression stay intact.
@@ -1247,6 +1259,15 @@ class RedemptionService:
                                 if recovered:
                                     self._publish_query_health()
                     except Exception as exc:
+                        if (
+                            isinstance(exc, httpx.HTTPStatusError)
+                            and exc.response.status_code == 429
+                            and str(exc.request.url).startswith(f"{GAMMA}/markets/")
+                        ):
+                            # Let in-flight reads finish. Do not turn a server
+                            # cooldown into hundreds of synthetic failures or
+                            # delay the next round's already identified claims.
+                            self._limited_round = True
                         failed = getattr(self.market, "availability_refresh_failed", None)
                         if failed is not None and r.store.generation == generation:
                             failed(token)

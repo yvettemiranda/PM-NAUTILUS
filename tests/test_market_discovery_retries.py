@@ -19,11 +19,21 @@ from test_runtime import setup
 def fast_backoffs(monkeypatch):
     real_sleep = asyncio.sleep
     delays = []
+    now = 100.0
+
+    async def advance(delay):
+        nonlocal now
+        now += delay + 0.000001
+        await real_sleep(0)
 
     async def sleep(delay):
         delays.append(delay)
-        await real_sleep(0)
+        await advance(delay)
 
+    # Count the discovery retry policy separately from the shared Gamma gate.
+    # Both see elapsed fake time, even for a long server-directed cooldown.
+    monkeypatch.setattr("pm_nautilus.gamma_http.monotonic", lambda: now)
+    monkeypatch.setattr("pm_nautilus.gamma_http.sleep", advance)
     monkeypatch.setattr("pm_nautilus.market.asyncio.sleep", sleep)
     monkeypatch.setattr("pm_nautilus.market.random.uniform", lambda low, high: 0)
     return delays

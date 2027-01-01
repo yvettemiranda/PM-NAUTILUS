@@ -113,7 +113,19 @@ def test_worker_and_cli_separate_receivables_from_cash(tmp_path, with_credit):
     output = tmp_path / "output.json"
     source.write_bytes(gzip.compress(raw))
     config.write_text(Preferences().model_dump_json())
-    main([str(source), str(output), "--preferences", str(config), "--cash", "1"])
+    # The bare service used below has no Compose overrides.
+    main(
+        [
+            str(source),
+            str(output),
+            "--preferences",
+            str(config),
+            "--cash",
+            "1",
+            "--candidate-batch-seconds",
+            "0",
+        ]
+    )
     local = json.loads(output.read_text())
     with TestClient(
         create_app(tmp_path / "web", public_data=False), base_url="http://localhost"
@@ -140,3 +152,67 @@ def test_worker_and_cli_separate_receivables_from_cash(tmp_path, with_credit):
         assert state["result"] == local
         assert local["summary"]["endingCash"] == ("50" if with_credit else "0")
         assert local["summary"]["endingReceivable"] == ("0" if with_credit else "50")
+
+
+def test_compose_pacing_matches_cli_and_cannot_be_overridden_by_upload(tmp_path, monkeypatch):
+    from pm_nautilus.backtest_cli import main
+    from pm_nautilus.strategy import Runtime
+    from test_backtest_engine import START, book, header, market
+
+    monkeypatch.delenv("PM_CANDIDATE_BATCH_SECONDS", raising=False)
+    monkeypatch.setattr(Runtime, "CANDIDATE_BATCH_NS", 0)
+    rows = [
+        header(end=START + 6000),
+        market(),
+        book("1", ask=80_000),
+        book("2", bid=920_000, ask=985_000),
+        book("1", at=START + 100),
+        book("1", at=START + 300, ask=80_000),
+        book("1", at=START + 1001, ask=80_000),
+    ]
+    raw = "\n".join(map(json.dumps, rows)).encode()
+    source = tmp_path / "flash.ndjson"
+    source.write_bytes(raw)
+    prefs = Preferences(maxBuyPriceCents=3)
+    config = tmp_path / "prefs.json"
+    config.write_text(prefs.model_dump_json())
+    local = tmp_path / "output.json"
+    control = tmp_path / "event.json"
+    args = ["--preferences", str(config), "--cash", "1"]
+    main([str(source), str(local), *args])
+    main([str(source), str(control), *args, "--candidate-batch-seconds", "0"])
+    assert len(json.loads(control.read_text())["fills"]) == 1
+    baseline = json.loads(local.read_text())
+    assert not baseline["fills"]
+    assert baseline["coverage"]["candidateBatchNs"] == 1_000_000_000
+    monkeypatch.setenv("PM_CANDIDATE_BATCH_SECONDS", "1")
+    root = tmp_path / "web"
+    with TestClient(create_app(root, public_data=False), base_url="http://localhost") as client:
+        defaults = client.get("/api/backtest/defaults")
+        assert defaults.json()["candidateBatchNs"] == 1_000_000_000
+        headers = {"x-pm-csrf": defaults.headers["x-pm-csrf"]}
+        info = client.put("/api/backtest/datasets", content=raw, headers=headers).json()["dataset"]
+        payload = dict(
+            sourceId=info["id"],
+            startMs=info["startMs"],
+            endMs=info["endMs"],
+            initialCash="1",
+            preferences=prefs.model_dump(mode="json"),
+        )
+        assert (
+            client.post(
+                "/api/backtest/jobs", json=payload | {"candidateBatchNs": 0}, headers=headers
+            ).status_code
+            == 422
+        )
+        job = client.post("/api/backtest/jobs", json=payload, headers=headers).json()["id"]
+        request = json.loads((root / "backtest" / "jobs" / job / "request.json").read_text())
+        assert request["candidateBatchNs"] == 1_000_000_000
+        assert request["sourceId"] == info["id"]
+        for _ in range(200):
+            state = client.get(f"/api/backtest/jobs/{job}").json()
+            if state["status"] != "running":
+                break
+            time.sleep(0.05)
+        assert state["status"] == "completed", state
+        assert state["result"] == baseline

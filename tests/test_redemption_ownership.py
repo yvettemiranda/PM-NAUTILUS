@@ -380,6 +380,7 @@ def test_failed_resolution_identification_restores_targets_and_retries_without_d
     }
     store.put("business", business)
     owner = SimpleNamespace(
+        mode="LIVE",
         store=store,
         business=business,
         cycle_id=lambda token: token.event_id,
@@ -423,6 +424,7 @@ def test_failed_test_confirmation_cannot_skip_durable_identified_stage(tmp_path)
         store = Store(tmp_path / "TEST.sqlite")
         owner = runtime(store)
         owner.mode = "TEST"
+        owner.now = 123456789
         claim = owner.business["claims"]["first"]
         try:
             store.db.execute("""
@@ -433,11 +435,13 @@ def test_failed_test_confirmation_cannot_skip_durable_identified_stage(tmp_path)
             with pytest.raises(sqlite3.IntegrityError):
                 await RedemptionService(owner, None).advance(claim)
             assert claim["state"] == "IDENTIFIED"
+            assert "confirmed_at_ns" not in claim
             assert store.get("business")["claims"]["first"]["state"] == "IDENTIFIED"
             owner.settlement_fill.assert_not_called()
             store.db.execute("DROP TRIGGER fail_test_confirmation")
             await RedemptionService(owner, None).advance(claim)
             assert claim["state"] == "CONFIRMED"
+            assert store.get("business")["claims"]["first"]["confirmed_at_ns"] == owner.now
             owner.settlement_fill.assert_not_called()
         finally:
             store.close()

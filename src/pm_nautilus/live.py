@@ -19,7 +19,7 @@ from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import msgspec
-from py_clob_client_v2.client import ClobClient
+from py_clob_client_v2.exceptions import PolyApiException
 from py_clob_client_v2.order_builder.builder import OrderBuilder
 from py_clob_client_v2.order_utils import Side
 from py_clob_client_v2.clob_types import (
@@ -48,6 +48,7 @@ from nautilus_trader.model.objects import Money, AccountBalance
 from .config import SCALE, micros
 from .execution import TestExecution
 from .live_account_guard import audit_open_orders, condition_inventory_matches, transient_read_error
+from .live_trade_limits import LiveClobClient, TradeLimits, WriteDeferred
 from .native import price, quantity, instrument_id
 from .position_custody import unburned_rights
 from .order_terms import (
@@ -215,7 +216,7 @@ def load_settings(*, require_live_enabled: bool = True):
 def live_factory(settings, wallet):
     def create(owner):
         creds = ApiCreds(settings["api_key"], settings["api_secret"], settings["passphrase"])
-        http = ClobClient(
+        http = LiveClobClient(
             "https://clob.polymarket.com",
             chain_id=137,
             key=settings["private_key"],
@@ -339,19 +340,55 @@ class _TrackedRetryManager:
         self.execution = execution
 
     async def run(self, name, details, *args, **kwargs):
+        if name == "cancel_order" and details:
+            # Both initial and deferred cancels in the pinned adapter use this
+            # operation. Wait only for a slot, never retry a submitted DELETE.
+            bucket = self.execution._trade_limits.cancels
+
+            async def cancel_attempt(operation, *params):
+                while True:
+                    order = self.execution._cache.order(details[0])
+                    intent = self.execution.owner.store.intent(details[0])
+                    if (
+                        not order
+                        or order.is_closed
+                        or not intent
+                        or intent.get("terminal")
+                        or intent.get("venue_terminal")
+                    ):
+                        return {"not_canceled": {}}  # Already terminal, no synthetic release.
+                    if delay := bucket.delay():
+                        await asyncio.sleep(delay)
+                        continue
+                    try:
+                        return await asyncio.to_thread(bucket.call, operation, *params)
+                    except WriteDeferred:
+                        # Another worker took the slot. No request has started.
+                        continue
+
+            return await self.inner.run(name, details, cancel_attempt, *args[1:], **kwargs)
+
         if name == "submit_order" and details:
             # SDK pool acquisition can yield after the signed identity is saved.
             # Share this final boundary with full ledger validation so a new
             # check cannot be crossed by a POST queued behind the pool.
             async with self.execution._ledger_gate.post():
                 self.execution._check_post_ready(details[0])
+                limits = getattr(self.execution, "_trade_limits", None)
+                if limits and limits.orders.delay():
+                    raise WriteDeferred
+                attempted = False
                 # The retry manager can schedule a worker before it returns or
                 # raises. Keep the conservative boundary used by crash recovery.
                 self.execution._post_possible.add(str(details[0]))
 
                 async def checked_attempt(*call_args, **call_kwargs):
+                    nonlocal attempted
+                    if attempted:
+                        raise _PostStateChanged("禁止重发可能已提交的订单")
+                    attempted = True
                     try:
-                        self.execution._check_post_ready(details[0])
+                        expected_id = self.execution._check_post_ready(details[0])
                     except ValueError as exc:
                         if str(details[0]) in self.execution._post_possible:
                             raise _PostStateChanged(str(exc)) from exc
@@ -359,7 +396,30 @@ class _TrackedRetryManager:
                     # This marks each actual attempt, not just pool acquisition.
                     # A late worker result must never release an unknown reservation.
                     self.execution._post_possible.add(str(details[0]))
-                    return await args[0](*call_args, **call_kwargs)
+                    if not limits:
+                        return await args[0](*call_args, **call_kwargs)
+                    # Debit at worker start, not when enqueuing on a busy pool.
+                    # Never queue a signed FAK to wait out a rate limit.
+                    try:
+                        response = await asyncio.to_thread(
+                            limits.orders.call, *call_args, **call_kwargs
+                        )
+                    except WriteDeferred:
+                        self.execution._post_possible.discard(str(details[0]))
+                        raise
+                    # The pinned adapter treats a missing/falsy success field as
+                    # a rejection and installs any returned orderID on success.
+                    # Neither is safe for a malformed or misdirected reply. Use
+                    # its existing transport-unknown path with the persisted ID.
+                    if isinstance(response, dict):
+                        success = response.get("success")
+                        if success is False or (
+                            success is True
+                            and expected_id
+                            and response.get("orderID") == expected_id
+                        ):
+                            return response
+                    raise PolyApiException(error_msg="订单回执缺失或与提交身份不符")
 
                 return await self.inner.run(name, details, checked_attempt, *args[1:], **kwargs)
         return await self.inner.run(name, details, *args, **kwargs)
@@ -397,6 +457,9 @@ class LiveExecution(PolymarketExecutionClient):
         n = owner.native
         super().__init__(
             asyncio.get_running_loop(), http, n.bus, n.cache, n.clock, provider, auth, config, None
+        )
+        self._trade_limits = (
+            http.trade_limits if isinstance(http, LiveClobClient) else TradeLimits()
         )
         self._retry_manager_pool = _TrackedRetryPool(self._retry_manager_pool, self)
         self.ready = False
@@ -752,6 +815,10 @@ class LiveExecution(PolymarketExecutionClient):
             self._post_possible.discard(oid)
 
     def defer_until_reconciled(self, event_id):
+        if self._trade_limits.orders.delay():
+            # Keep only the event, not an order, a quote or a reservation.
+            self._deferred_events.add(event_id)
+            return True
         if self.ready or not (self._account_check_epoch or self._unknown_submits):
             return False
         # Record the Event only; a recovered feed must arbitrate its current book.
@@ -774,17 +841,19 @@ class LiveExecution(PolymarketExecutionClient):
         oid = str(order.client_order_id)
         intent = r.store.intent(oid)
         if (
-            isinstance(exc, (MarketUnavailable, _StaleBuyPlan, _ReadUnavailable))
+            isinstance(exc, (MarketUnavailable, _StaleBuyPlan, _ReadUnavailable, WriteDeferred))
             or isinstance(exc, StoragePressure)
             and order.side == OrderSide.BUY
         ) and oid not in self._post_possible:
             # A known local deferral is not an account failure. Only a proven
             # unposted order can be released; other markets' exits remain supervised.
             if intent and not intent.get("terminal"):
-                if isinstance(exc, _ReadUnavailable):
+                if isinstance(exc, (_ReadUnavailable, WriteDeferred)):
                     self._deferred_events.add(intent["event_id"])
                 reason = (
-                    "账户核对暂时不可用：此订单尚未向交易所提交"
+                    "交易限速：未发送订单，等待按最新行情重新评估"
+                    if isinstance(exc, WriteDeferred)
+                    else "账户核对暂时不可用：此订单尚未向交易所提交"
                     if isinstance(exc, _ReadUnavailable)
                     else "行情已变化：旧买单未提交，等待按最新行情重新评估"
                     if isinstance(exc, _StaleBuyPlan)
@@ -1317,17 +1386,19 @@ class LiveExecution(PolymarketExecutionClient):
             self._check_buy_plan_current(i)
             if not self.open_orders_clear or not self.buy_valid(o, i):
                 raise ValueError("提交前资格/资金/暂停状态已变化")
+        return i.get("venue_id")
 
     def _is_unknown_submit_result(self, exc):
         # The pinned retry manager also returns None after a cancelled POST,
         # without recording an exception. The worker thread may still complete.
-        # A server error likewise cannot prove the venue refused the order.
+        # Timeouts, nonstandard 2xx, redirects and server errors cannot prove
+        # rejection. Preserve explicit client errors including HTTP 429.
         status = getattr(exc, "status_code", None)
         return (
             exc is None
             or isinstance(exc, _PostStateChanged)
             or super()._is_unknown_submit_result(exc)
-            or (isinstance(status, int) and status >= 500)
+            or (isinstance(status, int) and (status == 408 or not 400 <= status < 500))
         )
 
     def _handle_unknown_submit_result(

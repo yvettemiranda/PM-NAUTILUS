@@ -18,6 +18,14 @@ OPTIONAL_PROFILE_FIELDS = frozenset(
 )
 
 
+def candidate_batch_ns(seconds: str) -> int:
+    """Use the same conversion as the service for sub-second candidate windows."""
+    value = float(seconds)
+    if not 0 <= value <= 10:
+        raise ValueError("PM_CANDIDATE_BATCH_SECONDS 须为 0–10")
+    return int(value * 1_000_000_000)
+
+
 def micros(value: object) -> int:
     # Public quotes repeat the same price/size strings constantly. The result
     # of a str is fixed; errors are never cached and raise exactly as before.

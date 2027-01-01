@@ -5,7 +5,7 @@ import json
 import sqlite3
 import sys
 from bisect import bisect_left, bisect_right
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,14 +48,19 @@ def export_observed(path, start_ms, end_ms):
         credits = []
         unmatched = 0
         receipts = None
+        # Older TEST orders reused submission time for every fill. An event
+        # cannot be observed before its own construction, or between ticks by
+        # a replay clock with only ms precision. Apply that rule BEFORE slicing.
         rows = db.execute(
-            """SELECT payload FROM native_events
-               WHERE kind='OrderFilled' AND
-               CAST(json_extract(CAST(payload AS TEXT), '$.ts_event') AS INTEGER) BETWEEN ? AND ?
+            """SELECT seq, payload,
+                      max(json_extract(CAST(payload AS TEXT), '$.ts_event'),
+                          coalesce(json_extract(CAST(payload AS TEXT), '$.ts_init'), 0)) AS seen
+               FROM native_events WHERE kind='OrderFilled' AND seen > ? AND seen <= ?
                ORDER BY seq""",
-            (start_ms * NS_PER_MS, (end_ms + 1) * NS_PER_MS - 1),
+            ((start_ms - 1) * NS_PER_MS, end_ms * NS_PER_MS),
         )
-        for (payload,) in rows:
+        for seq, payload, seen in rows:
+            at_ms = (seen + NS_PER_MS - 1) // NS_PER_MS
             event = json.loads(payload)
             facts = event["info"]
             if facts["pm_generation"] != generation:
@@ -93,7 +98,7 @@ def export_observed(path, start_ms, end_ms):
                     credits.append(
                         {
                             "type": "settlement_credit",
-                            "atMs": event["ts_event"] // NS_PER_MS,
+                            "atMs": at_ms,
                             "conditionId": claim["condition_id"],
                             "tokenId": intent[0],
                             "protocolVersion": claim.get("protocol_version", "v1"),
@@ -101,7 +106,21 @@ def export_observed(path, start_ms, end_ms):
                     )
             fills.append(
                 {
-                    "atMs": event["ts_event"] // NS_PER_MS,
+                    "atMs": at_ms,
+                    "sequence": seq,
+                    # JS cannot represent Unix nanoseconds as exact numbers.
+                    "eventNs": str(event["ts_event"]),
+                    "initNs": str(event["ts_init"]) if "ts_init" in event else None,
+                    "submittedNs": str(facts["pm_submitted_ns"])
+                    if "pm_submitted_ns" in facts
+                    else None,
+                    "decisionNs": str(facts["pm_decision_ns"])
+                    if "pm_decision_ns" in facts
+                    else None,
+                    "bookNs": str(facts["pm_book_ns"]) if "pm_book_ns" in facts else None,
+                    "bookObservedNs": str(facts["pm_book_observed_ns"])
+                    if "pm_book_observed_ns" in facts
+                    else None,
                     "tokenId": intent[0],
                     "side": event["order_side"],
                     "kind": facts["pm_kind"],
@@ -114,6 +133,7 @@ def export_observed(path, start_ms, end_ms):
             )
     return {
         "schema": COMPARISON_SCHEMA,
+        "timingPolicy": "ceil_max_event_init_ns",
         "startMs": start_ms,
         "endMs": end_ms,
         "fills": fills,
@@ -265,9 +285,12 @@ def _compare_equity(actual_rows, simulated_rows, max_time_ms):
     taken = set()
     no_nearby = unpriced_pair = sum_abs_error = max_abs_error = max_skew = count = 0
     first_delta = last_delta = None
-    for at, total, _ in simulated:
+    pnl_pairs = pnl_missing = pnl_max = pnl_sum = 0
+    for at, total, pnl in simulated:
         before = bisect_left(actual_times, at - max_time_ms)
-        after = bisect_right(actual_times, at + max_time_ms)
+        # As-of comparison: even with tolerance, never borrow a later
+        # portfolio sample to value an earlier replay decision.
+        after = bisect_right(actual_times, at)
         closest = min(
             (i for i in range(before, after) if i not in taken),
             key=lambda i: (abs(actual_times[i] - at), actual_times[i], i),
@@ -277,10 +300,17 @@ def _compare_equity(actual_rows, simulated_rows, max_time_ms):
             no_nearby += 1
             continue
         taken.add(closest)
-        other_at, other_total, _ = actual[closest]
+        other_at, other_total, other_pnl = actual[closest]
         if total is None or other_total is None:
             unpriced_pair += 1
             continue
+        if pnl is not None and other_pnl is not None:
+            pnl_pairs += 1
+            pnl_error = abs(pnl - other_pnl)
+            pnl_sum += pnl_error
+            pnl_max = max(pnl_max, pnl_error)
+        else:
+            pnl_missing += 1
         delta = total - other_total
         if first_delta is None:
             first_delta = delta
@@ -294,6 +324,12 @@ def _compare_equity(actual_rows, simulated_rows, max_time_ms):
         "replaySamples": len(simulated),
         "pairedValuedSamples": count,
         "pairedUnpricedSamples": unpriced_pair,
+        "matchingPolicy": "as_of",
+        "observedSamplesNotPaired": len(actual) - len(taken),
+        "pairedPnlSamples": pnl_pairs,
+        "valuedPairsWithoutPnl": pnl_missing,
+        "maxAbsolutePnlDelta": units(pnl_max) if pnl_pairs else None,
+        "meanAbsolutePnlDelta": units(pnl_sum // pnl_pairs) if pnl_pairs else None,
         "replaySamplesWithoutNearbyObservation": no_nearby,
         "maxMatchSkewMs": max_time_ms,
         "maxObservedMatchSkewMs": max_skew if count else None,
@@ -301,6 +337,30 @@ def _compare_equity(actual_rows, simulated_rows, max_time_ms):
         "maxAbsoluteTotalDelta": units(max_abs_error) if count else None,
         "firstTotalDelta": units(first_delta),
         "lastTotalDelta": units(last_delta),
+    }
+
+
+def _fill_flows(actual, simulated):
+    # A change in cash or inventory can be verified without knowing the
+    # starting portfolio. Never guess absolute holdings or accrued receivables.
+    cash = fees = settlement = 0
+    changes = Counter()
+    for rows, sign in ((actual, -1), (simulated, 1)):
+        for row in rows:
+            qty_direction = sign if row.side == "BUY" else -sign
+            cash -= qty_direction * row.amount
+            fees += sign * row.fee
+            changes[row.token] += qty_direction * row.quantity
+            if row.kind == "SETTLEMENT":
+                settlement += sign * row.amount
+    differences = [(token, quantity) for token, quantity in changes.items() if quantity]
+    return {
+        "sameOrderedFills": actual == simulated,
+        "netCashFlowDelta": units(cash),
+        "feeDelta": units(fees),
+        "settlementCreditDelta": units(settlement),
+        "tokenQuantityMismatchCount": len(differences),
+        "tokenQuantityDeltaExamples": {key: units(qty) for key, qty in differences[:MAX_DETAILS]},
     }
 
 
@@ -351,8 +411,9 @@ def compare(replay, observed, *, tolerance_ms=5_000, tolerance_price="0", tolera
         "startMs": start,
         "endMs": end,
         "replayCoverage": run.get("coverage"),
+        "fillFlowComparison": _fill_flows(actual, simulated) if complete else None,
         "equityComparison": _compare_equity(
-            observed_document.get("equity", []), run.get("equity", []), 30_000
+            observed_document.get("equity", []), run.get("equity", []), tolerance_ms
         ),
         "fullFillLists": complete,
         "observedFillCount": actual_count,
@@ -381,7 +442,7 @@ def compare(replay, observed, *, tolerance_ms=5_000, tolerance_price="0", tolera
             "精确匹配要求时间、合约、方向、类别、价格、数量、手续费及金额全部相同。",
             "同合约、方向、类别按最近时间逐笔配对，同一成交最多使用一次；未配对也可能是行情或起点差异。",
             "价格和份额容差不包含手续费或金额差异，报告分别列出这些差异。",
-            "权益只对照 30 秒内最近的独立样本；缺失估值不补零，也不插值。",
+            "权益按相同时间容差向前查找已观测样本，零容差仅同毫秒匹配。缺失估值不补零或插值。",
             "报告仅核对给定成交列表，起始状态、参数与行情覆盖需独立核对。"
             if complete
             else "至少一方的成交列表截断，未匹配项和比例不能代表完整时段。",

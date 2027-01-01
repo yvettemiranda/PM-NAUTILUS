@@ -1086,6 +1086,8 @@ class MarketService:
                 )
                 at = max(ts, b.timestamp) if change.get("epoch") else ts
                 if side and b.delta(side, levels, at):
+                    if getattr(r, "mode", None) == "TEST":
+                        b._observed_ns = r.now
                     r.checkpoint_shadow(tid, shadow)
                     r.native.feed_delta(r.tokens[tid], b, side, levels)
                     r.dirty.add(r.cycle_id(r.tokens[tid]))

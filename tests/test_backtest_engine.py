@@ -240,7 +240,19 @@ def test_cli_reads_one_independent_dataset_by_content(tmp_path, compressed):
         map(json.dumps, [header(), market(), book("1"), book("2", bid=970_000, ask=980_000), batch])
     ).encode()
     source.write_bytes(gzip.compress(data) if compressed else data)
-    run_cli([str(source), str(output), "--preferences", str(config), "--cash", "1"])
+    # This fixture covers the legacy per-event path (no service batching).
+    run_cli(
+        [
+            str(source),
+            str(output),
+            "--preferences",
+            str(config),
+            "--cash",
+            "1",
+            "--candidate-batch-seconds",
+            "0",
+        ]
+    )
     assert json.loads(output.read_text())["summary"]["endingCash"] == "22.5"
 
 
@@ -402,3 +414,14 @@ def test_warmup_book_cannot_trade_before_boundary_correction(first_event):
     else:
         r = replay(*rows, start_ms=START)
         assert r["fills"] == [] and r["summary"]["endingCash"] == "1"
+
+
+def test_input_evidence_uses_only_the_as_of_prefix_including_warmup():
+    rows = (header(), market(), book("1"), book("2", bid=970_000, ask=980_000))
+    digest = hashlib.sha256(("\n".join(map(json.dumps, rows)) + "\n").encode()).hexdigest()
+    timing = dict(start_ms=START + 5, end_ms=START + 60)
+    baseline = replay(*rows, **timing)
+    assert baseline["coverage"]["inputPrefixSha256"] == digest
+    assert replay(*rows, delta("1", 61, 450_000, 100_000_000), **timing) == baseline
+    changed = replay(*rows, delta("1", 60, 450_000, 100_000_000), **timing)
+    assert changed["coverage"]["inputPrefixSha256"] != digest

@@ -566,6 +566,10 @@ class Runtime:
         previous = (dict(b.bid.external), dict(b.ask.external)) if b.ready else None
         if not b.snapshot(bids, asks, self.now if timestamp is None else timestamp):
             return
+        if self.mode == "TEST":
+            # Application time of the accepted book, never a venue timestamp.
+            # Deliberately transient, like the subscription cursor.
+            b._observed_ns = self.now
         self.checkpoint_shadow(token_id, shadow)
         if self.held_book_gaps.pending:
             self.held_book_gaps.ready(token_id)

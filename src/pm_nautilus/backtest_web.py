@@ -93,7 +93,8 @@ class BacktestRequest(BaseModel):
 
 
 class BacktestService:
-    def __init__(self, data_root):
+    def __init__(self, data_root, *, candidate_batch_ns=0):
+        self.candidate_batch_ns = candidate_batch_ns
         self.root = Path(data_root).absolute() / "backtest"
         self.datasets = self.root / "datasets"
         self.work = self.root / "jobs"
@@ -222,6 +223,8 @@ class BacktestService:
             json.dumps(
                 {
                     "id": key,
+                    "sourceId": payload.sourceId,
+                    "candidateBatchNs": self.candidate_batch_ns,
                     "preferences": prefs.model_dump(mode="json"),
                     "initialCash": payload.initialCash,
                     "startMs": payload.startMs,

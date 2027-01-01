@@ -3,15 +3,20 @@
 import argparse
 import json
 import os
+import re
 import tempfile
 from collections import defaultdict
 from dataclasses import asdict, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from heapq import heappop, heappush
+from itertools import groupby
 from pathlib import Path
 
+from . import backtest_engine
+from .books import Book
 from .config import SCALE, micros
 from .market import normalize, resolution
+from .market_feed import MarketFeed
 
 KINDS = {"book", "price_change", "tick_size_change", "market_resolved"}
 BOOK_COLUMNS = [
@@ -30,23 +35,66 @@ BOOK_COLUMNS = [
     "new_tick_size",
     "winning_asset_id",
     "winning_outcome",
+    "frame_id",
+    "message_id",
 ]
-PROVENANCE_COLUMNS = ["row_ordinal", "sequence", "twin_seq_delta", "twin_recv_delta_ns"]
+PROVENANCE_COLUMNS = [
+    "row_ordinal",
+    "sequence",
+    "twin_seq_delta",
+    "twin_recv_delta_ns",
+    # Optional on older PF captures. Collector sequence is not an exchange cursor.
+    "venue_seq",
+    "venue_epoch",
+    "source_witness",
+    "frame_id",
+    "message_id",
+]
 HOUR_MS = 3_600_000
+NS_PER_MS = 1_000_000
+EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
-def utc_ms(value):
+def _time_ns(value):
+    if value.tzinfo is None:
+        raise ValueError("时间须带时区")
+    delta = value - EPOCH
+    return ((delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds) * 1000
+
+
+def _ceil_ms(ns):
+    return -(-ns // NS_PER_MS)
+
+
+def _utc_ns(value):
     if type(value) is int and 0 < value <= 4_102_444_800_000:
-        return value
+        return value * NS_PER_MS
     if not isinstance(value, str):
         raise ValueError("时间须为 ISO 8601（带时区）或毫秒时间戳")
     dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    if dt.tzinfo is None:
-        raise ValueError("时间须带时区")
-    at = round(dt.timestamp() * 1000)
-    if not 0 < at <= 4_102_444_800_000:
+    # fromisoformat truncates fractional digits beyond microseconds. A late
+    # observation or receipt must never become available one millisecond early.
+    fraction = re.search(r"[T ]\d\d:?\d\d:?\d\d[.,](\d+)", value)
+    nanos = fraction[1][6:] if fraction else ""
+    if any(c != "0" for c in nanos[3:]):
+        raise ValueError("时间精度不能高于纳秒")
+    ns = _time_ns(dt) + int(nanos[:3].ljust(3, "0"))
+    if not 0 < ns <= 4_102_444_800_000 * NS_PER_MS:
         raise ValueError("时间超出支持范围")
-    return at
+    return ns
+
+
+def utc_ms(value, *, floor=False):
+    ns = _utc_ns(value)
+    return ns // NS_PER_MS if floor else _ceil_ms(ns)
+
+
+def _check_observation(raw, observed_ns):
+    # endDate/startDate are contractual and may legitimately be in the future.
+    # A later version timestamp on the snapshot itself is different.
+    for key in ("createdAt", "updatedAt"):
+        if raw.get(key) and _utc_ns(raw[key]) > observed_ns:
+            raise ValueError(f"官方资料 {key} 晚于声明的观测时间，不能回填旧时段")
 
 
 def asset_id(blob):
@@ -71,7 +119,18 @@ def filtered_rows(path, column, selection, columns):
         mask = pc.is_in(batch[column], value_set=choices)
         if column == "market":
             mask = pc.and_(mask, pc.is_in(batch["event_type"], value_set=pa.array(sorted(KINDS))))
-        yield from batch.filter(mask).to_pylist()
+        selected = batch.filter(mask)
+        if column == "market" and selected.num_rows:
+            # Avoid floats, local timezone defaults and Python datetime's
+            # microsecond truncation when an input carries nanosecond precision.
+            stamp = selected.column("timestamp")
+            if not pa.types.is_timestamp(stamp.type) or not stamp.type.tz:
+                raise ValueError("档案时间须为带时区的时间戳")
+            nanos = pc.cast(pc.cast(stamp, pa.timestamp("ns", tz="UTC")), pa.int64())
+            selected = selected.set_column(
+                selected.schema.get_field_index("timestamp"), "timestamp", nanos
+            )
+        yield from selected.to_pylist()
 
 
 def matching_archive(lean, provenance, identities):
@@ -92,15 +151,36 @@ def matching_archive(lean, provenance, identities):
     result = []
     for row in rows:
         order = aux[row["row_ordinal"]]
-        venue = round(row["timestamp"].timestamp() * 1000)
-        received = venue + row["recv_lag_ms"]
-        key = (received, order["sequence"], row["row_ordinal"])
+        stamp = row["timestamp"]
+        lag = row["recv_lag_ms"]
+        if type(stamp) is not int or type(lag) is not int or type(order["sequence"]) is not int:
+            raise ValueError("盘口缺少有效时间或档案序号")
+        venue = stamp // NS_PER_MS
+        received = stamp + lag * NS_PER_MS
+        row["epoch"] = order.get("venue_epoch")
+        row["seq"] = order.get("venue_seq")
+        row["frame"] = next(
+            (
+                part[key]
+                for part in (order, row)
+                for key in ("frame_id", "message_id")
+                if part.get(key) not in (None, "")
+            ),
+            None,
+        )
+        row["witness"] = order.get("source_witness")
+        key = (_ceil_ms(received), received, order["sequence"], row["row_ordinal"])
         result.append((key, venue, row, False))
         if row["mirror_dropped"]:
-            if order["twin_seq_delta"] is None or order["twin_recv_delta_ns"] is None:
+            if (
+                type(order.get("twin_seq_delta")) is not int
+                or type(order.get("twin_recv_delta_ns")) is not int
+            ):
                 raise ValueError("档案缺少恢复镜像这笔盘口所需的顺序")
+            twin_received = received + order["twin_recv_delta_ns"]
             twin_key = (
-                received + order["twin_recv_delta_ns"] // 1_000_000,
+                _ceil_ms(twin_received),
+                twin_received,
                 order["sequence"] + order["twin_seq_delta"],
                 row["row_ordinal"],
             )
@@ -153,16 +233,23 @@ def wire_event(raw, tokens_by_condition, observed, venue, mirror):
     }
 
 
-def facts(config, root, identities, first, last):
+def facts(config, root, identities, first_ns, last_ns):
     """Apply only time-labelled official observations, without fabricating past fields."""
-    changes = defaultdict(list)
+    changes = defaultdict(dict)
+    dated_tags = {}
     for item in config.get("metadata", []):
-        at = utc_ms(item["observedAt"])
-        if not first <= at <= last:
+        observed_ns = _utc_ns(item["observedAt"])
+        if not first_ns <= observed_ns <= last_ns:
             raise ValueError("市场观测时间超出行情包范围")
+        if "officialTags" in item:
+            tags = item["officialTags"]
+            if observed_ns in dated_tags and dated_tags[observed_ns] != tags:
+                raise ValueError("同一时刻的官方栏目名单冲突")
+            dated_tags[observed_ns] = tags
         for name in item.get("events", []):
             official = json.loads((root / name).read_text(encoding="utf-8"))
             for event in official if isinstance(official, list) else [official]:
+                _check_observation(event, observed_ns)
                 normalized = normalize(
                     event,
                     include_independent=True,
@@ -170,41 +257,52 @@ def facts(config, root, identities, first, last):
                     include_v2=True,
                     allow_legacy_ctf=True,
                 )
-                changes[at].extend(
-                    token for token in normalized if condition_id(token.condition_id) in identities
-                )
-    for at in changes:
-        tokens = changes[at]
-        counts = defaultdict(list)
-        for token in tokens:
-            counts[condition_id(token.condition_id)].append(token)
-        if any(len(pair) != 2 or len({t.token_id for t in pair}) != 2 for pair in counts.values()):
-            raise ValueError("同一时刻的官方市场资料没有恰好两份合约或有重复")
-    return changes
+                # normalize omits halted/closed and malformed markets. A fresh
+                # observation of such a market invalidates its previous open pair.
+                # Absence from an unrelated event is not a close notification.
+                pairs = defaultdict(list)
+                for token in normalized:
+                    pairs[condition_id(token.condition_id)].append(token)
+                for raw in event.get("markets") or ():
+                    if not isinstance(raw, dict) or not raw.get("conditionId"):
+                        continue
+                    identity = condition_id(raw["conditionId"])
+                    if identity not in identities:
+                        continue
+                    _check_observation(raw, observed_ns)
+                    pair = pairs.get(identity)
+                    if identity in changes[observed_ns] or (
+                        pair and (len(pair) != 2 or len({t.token_id for t in pair}) != 2)
+                    ):
+                        raise ValueError("同一时刻的官方市场资料没有恰好两份合约或有重复")
+                    changes[observed_ns][identity] = pair
+    return changes, dated_tags
 
 
-def settlements(config, root, first, last):
+def settlements(config, root, first_ns, last_ns):
     result = defaultdict(list)
     credited = set()
     for entry in config.get("settlements", []):
-        at = utc_ms(entry["observedAt"])
-        if not first <= at <= last:
+        observed_ns = _utc_ns(entry["observedAt"])
+        if not first_ns <= observed_ns <= last_ns:
             raise ValueError("结算观测时间超出行情包范围")
         raw = json.loads((root / entry["market"]).read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             raise ValueError("官方结算资料须为单个市场对象")
+        _check_observation(raw, observed_ns)
         if ("creditedAt" in entry) != ("tokenId" in entry):
             raise ValueError("结算到账须同时提供 creditedAt 和 tokenId")
         credit_at = None
         if "creditedAt" in entry:
-            credit_at = utc_ms(entry["creditedAt"])
-            if credit_at < at:
+            credited_ns = _utc_ns(entry["creditedAt"])
+            if credited_ns < observed_ns:
                 raise ValueError("到账时间不能早于结算观测时间")
+            credit_at = _ceil_ms(credited_ns)
             identity = condition_id(raw.get("conditionId"))
             if identity in credited:
                 raise ValueError("同一市场的结算到账记录重复")
             credited.add(identity)
-        result[at].append((raw, credit_at, entry.get("tokenId")))
+        result[observed_ns].append((raw, credit_at, entry.get("tokenId")))
     return result
 
 
@@ -214,28 +312,178 @@ def _hour_files(config, first, last):
         hour = utc_ms(entry["hour"])
         if hour % HOUR_MS or hour in hours:
             raise ValueError("档案批次须是唯一的 UTC 整点")
-        if first // HOUR_MS * HOUR_MS <= hour <= last:
+        if first // HOUR_MS * HOUR_MS - HOUR_MS <= hour <= last + HOUR_MS:
             hours[hour] = entry["files"]
     return hours
 
 
+def _timeline(hours, root, wanted, first_ns, last_ns, fact_times):
+    # Bucket by *receipt*. A delayed packet (or a mirror with signed skew)
+    # can belong on either side of a shard boundary. Read each file only once;
+    # one adjacent shard of look-ahead is used for sorting, never for pricing.
+    buckets = defaultdict(list)
+    start_hour = _ceil_ms(first_ns) // HOUR_MS * HOUR_MS
+    last = last_ns // NS_PER_MS
+    for observed_ns in fact_times:
+        if first_ns <= observed_ns <= last_ns:
+            at = _ceil_ms(observed_ns)
+            # The shorter sort key wins exact ties with quotes, never earlier
+            # receipts which merely round up to this same replay millisecond.
+            buckets[at // HOUR_MS * HOUR_MS].append(((at, observed_ns), None, "facts", False))
+    for hour in range(start_hour - HOUR_MS, last + HOUR_MS + 1, HOUR_MS):
+        for files in hours.get(hour, ()):
+            for entry in matching_archive(root / files["lean"], root / files["provenance"], wanted):
+                at, received_ns = entry[0][:2]
+                if first_ns <= received_ns <= last_ns:
+                    bucket = at // HOUR_MS * HOUR_MS
+                    if abs(bucket - hour) > HOUR_MS:
+                        raise ValueError("盘口接收时间与所列档案小时相差超过一小时")
+                    buckets[bucket].append(entry)
+        ready = hour - HOUR_MS
+        if ready < start_hour:
+            continue
+        timeline = buckets.pop(ready, [])
+        if not hours.get(ready):
+            boundary_ns = max(ready * NS_PER_MS, first_ns)
+            timeline.append(((_ceil_ms(boundary_ns), boundary_ns), None, "gap", False))
+        timeline.sort(key=lambda item: item[0])
+        yield from timeline
+        del timeline
+
+
+class _ArchiveFeed:
+    """Use the public feed's per-asset sequence gates, without retaining L2 depth."""
+
+    def __init__(self):
+        self.feed = MarketFeed()
+        self.books = {}
+        self.tokens = {}
+
+    def disconnect(self, ids):
+        for tid in ids:
+            self.books[tid].disconnect()
+
+    def reset(self, ids):
+        ids = [tid for tid in ids if tid in self.books]
+        # An explicit archive gap is a new subscription boundary. Keep sequence
+        # floors on numbered snapshots; a fresh legacy baseline is still allowed.
+        self.feed.begin_resync(self, ids)
+        self.feed.resync_sent(self, ids)
+
+    def observe(self, event, raw):
+        tid = event["tokenId"]
+        if event["type"] == "tick":
+            self.reset([tid])
+            return event
+        if tid not in self.books:
+            self.books[tid] = Book()
+        book = self.books[tid]
+        ts = event["venueMs"] * NS_PER_MS
+        seq, epoch = raw["seq"], raw["epoch"]
+        if seq is not None and not epoch:
+            raise ValueError("档案交易所行情序号缺少发布周期")
+        position = {"seq": seq, "epoch": epoch}
+        if event["type"] == "book":
+            accepted = self.feed.snapshot(self, tid, position, ts)
+            if accepted is None:
+                return None
+            if isinstance(accepted, set):
+                return {"type": "gap", "atMs": event["atMs"], "tokenIds": [tid]}
+            book.ready = True
+            book.timestamp = max(book.timestamp, ts) if epoch else ts
+        else:
+            if not book.ready and not book._feed_resync and epoch:
+                # Even before the first snapshot, remember the latest sequence
+                # so a late baseline cannot roll back changes already observed.
+                self.feed.begin_resync(self, [tid])
+                self.feed.resync_sent(self, [tid])
+            change = position | {"asset_id": tid, "side": event["side"]}
+            msg = {"market": self.tokens[tid].condition_id, "price_changes": [change]}
+            kept, resync = self.feed.changes(self, {tid}, msg, ts)
+            if resync:
+                return {"type": "gap", "atMs": event["atMs"], "tokenIds": [tid]}
+            if not kept["price_changes"] and book.ready:
+                return None
+            if book.ready:
+                book.timestamp = max(book.timestamp, ts)
+        # A numbered stream may have small venue clock regressions. Match the
+        # monotone book clock used by MarketService, without changing atMs.
+        if epoch and book.ready:
+            event["venueMs"] = book.timestamp // NS_PER_MS
+        return event
+
+
+def _frame_key(entry):
+    key, venue, row, _ = entry
+    if not isinstance(row, dict) or row["event_type"] != "price_change" or row["frame"] is None:
+        return None
+    return key[0], venue, row["market"], row["witness"], row["frame"]
+
+
+def _frame_groups(timeline):
+    # A later fragment of the same message invalidates the earlier boundary.
+    # Inspect only this receive millisecond, never rearrange intervening rows.
+    for _, entries in groupby(timeline, lambda entry: entry[0][0]):
+        groups = []
+        seen = set()
+        complete = True
+        for key, group in groupby(entries, _frame_key):
+            groups.append((key, list(group)))
+            if key is not None:
+                identity = key[2:]  # market, witness and original message ID
+                if identity in seen:
+                    complete = False
+                seen.add(identity)
+        for key, group in groups:
+            yield key, group, complete
+
+
+def _frame_events(events, complete):
+    # Explicit IDs only. Different updates in the same millisecond can be
+    # unrelated. Without an ID the engine defers decisions, not book updates.
+    pending = []
+    blocked = set()
+    for event in events:
+        if event["type"] == "gap":
+            blocked.update(event["tokenIds"])
+            yield event
+        else:
+            pending.append(event)
+    pending = [e for e in pending if e["tokenId"] not in blocked]
+    if pending:
+        yield {
+            "type": "delta_batch",
+            "frameComplete": complete,
+            "atMs": pending[0]["atMs"],
+            "venueMs": max(e["venueMs"] for e in pending),
+            "changes": [{key: e[key] for key in ("tokenId", "side", "levels")} for e in pending],
+        }
+
+
 def records(config, root):
-    first, last = utc_ms(config["start"]), utc_ms(config["end"])
+    first_ns, last = _utc_ns(config["start"]), utc_ms(config["end"], floor=True)
+    first, last_ns = _ceil_ms(first_ns), last * NS_PER_MS
     if last <= first:
         raise ValueError("结束时间须晚于开始时间")
     wanted = {condition_id(s) for s in config["conditions"]}
     if not wanted:
         raise ValueError("请声明历史回测中应覆盖的市场")
     hours = _hour_files(config, first, last)
-    updates = facts(config, root, wanted, first, last)
-    payouts = settlements(config, root, first, last)
-    tokens_by_condition = defaultdict(list)
-    metadata_markets = {condition_id(t.condition_id) for batch in updates.values() for t in batch}
+    updates, dated_tags = facts(config, root, wanted, first_ns, last_ns)
+    payouts = settlements(config, root, first_ns, last_ns)
+    tokens_by_condition = {}
+    feed = _ArchiveFeed()
+    metadata_markets = {key for batch in updates.values() for key, pair in batch.items() if pair}
     notes = [
         f"声明 {len(wanted)} 个条件；其中 {len(wanted - metadata_markets)} 个缺可用官方市场资料。",
         "Pendulum Flow v3.1 历史盘口档案仅覆盖清单内的市场。请另行核对档案缺口和当时可见的市场。",
         "官方市场资料从记录的观测时刻生效。结算结果确认应收金额，到账记录决定资金何时可用。",
-    ] + config.get("notes", [])
+        "消息标识缺失或同一毫秒内出现交错分片时，推迟到该毫秒末评估。档案序号不等于交易所序号。",
+        "交易所时钟允许小幅领先记录机；缺交易所发布周期和序号的旧资料无法自动检出缺号。",
+    ]
+    if not dated_tags and config.get("officialTags"):
+        notes.append("使用清单声明在起点即已知且全期有效的官方栏目，请确认未采用期末名单。")
+    notes.extend(config.get("notes", []))
     yield {
         "type": "header",
         "version": 1,
@@ -243,47 +491,49 @@ def records(config, root):
         "startMs": first,
         "endMs": last,
         "coverage": "partial",
+        "evaluationPolicy": "end_of_millisecond",
         "notes": notes,
     }
-    tags = config.get("officialTags", [])
-    manual_gaps = {utc_ms(gap) for gap in config.get("gaps", [])}
-    fact_times = sorted(updates.keys() | payouts.keys() | manual_gaps)
+    tags = [] if dated_tags else config.get("officialTags", [])
+    manual_gaps = {_utc_ns(gap) for gap in config.get("gaps", [])}
+    fact_times = updates.keys() | payouts.keys() | manual_gaps | dated_tags.keys()
     archive_events = 0
     closed = set()
     credits = []
-    for hour in range(first // HOUR_MS * HOUR_MS, last + 1, HOUR_MS):
-        begin, end = max(first, hour), min(last + 1, hour + HOUR_MS)
-        timeline = []
-        for at in fact_times:
-            if begin <= at < end:
-                timeline.append(((at, -2, 0), None, "facts", False))
-        file_set = hours.get(hour, [])
-        for files in file_set:
-            for entry in matching_archive(root / files["lean"], root / files["provenance"], wanted):
-                if begin <= entry[0][0] < end:
-                    timeline.append(entry)
-        if not file_set:
-            timeline.append(((begin, -1, 0), None, "gap", False))
-        for (at, _, _), venue, row, mirror in sorted(timeline, key=lambda item: item[0]):
-            # Receipts have no exchange sequence. Process all observations at a
-            # given millisecond before making that millisecond's credit available.
+    timeline = _timeline(hours, root, wanted, first_ns, last_ns, fact_times)
+    for frame_key, entries, complete in _frame_groups(timeline):
+        frame = []
+        for key, venue, row, mirror in entries:
+            at, observed_ns = key[:2]
+            # Account receipts follow *all* market observations at the same time.
             while credits and credits[0][0] < at:
                 yield heappop(credits)[2]
             if row == "facts":
-                grouped = defaultdict(list)
-                for t in updates.get(at, []):
-                    identity = condition_id(t.condition_id)
-                    if identity not in closed:
-                        grouped[identity].append(t)
-                tokens_by_condition.update(grouped)
-                if grouped:
-                    yield {
-                        "type": "market",
-                        "atMs": at,
-                        "tokens": [asdict(t) for pair in grouped.values() for t in pair],
-                        "officialTags": tags,
-                    }
-                for raw, credit_at, token_id in payouts.get(at, []):
+                batch = []
+                for identity, pair in updates.get(observed_ns, {}).items():
+                    old = tokens_by_condition.get(identity)
+                    if pair is None:
+                        if not old or not old[0].open:
+                            continue
+                        pair = [replace(t, open=False) for t in old]
+                    elif identity in closed:
+                        # A resolution received before registration is terminal.
+                        # Keep the identity for later official settlement only.
+                        if old:
+                            continue
+                        pair = [replace(t, open=False) for t in pair]
+                    if old:
+                        if {t.token_id for t in old} != {t.token_id for t in pair}:
+                            raise ValueError("同一市场的合约身份发生改变")
+                        if not pair[0].open or not old[0].open or old[0].tick != pair[0].tick:
+                            feed.reset(t.token_id for t in pair)
+                    tokens_by_condition[identity] = pair
+                    feed.tokens.update((t.token_id, t) for t in pair)
+                    batch.extend(asdict(t) for t in pair)
+                tags = dated_tags.get(observed_ns, tags)
+                if batch or observed_ns in dated_tags:
+                    yield {"type": "market", "atMs": at, "tokens": batch, "officialTags": tags}
+                for raw, credit_at, token_id in payouts.get(observed_ns, []):
                     condition = raw.get("conditionId")
                     pair = tokens_by_condition.get(condition_id(condition))
                     mapping = resolution(raw, pair[0], known_tokens=pair) if pair else None
@@ -309,15 +559,39 @@ def records(config, root):
                         "protocolVersion": pair[0].protocol_version,
                         "payouts": mapping,
                     }
-                if at in manual_gaps:
+                if observed_ns in manual_gaps:
+                    feed.reset(feed.books)
                     yield {"type": "gap", "atMs": at}
-            elif row == "gap":
+                continue
+            if row == "gap":
+                feed.reset(feed.books)
                 yield {"type": "gap", "atMs": at}
-            elif row["market"] in tokens_by_condition and row["market"] not in closed:
-                archive_events += 1
-                if row["event_type"] == "market_resolved":
-                    closed.add(row["market"])
-                yield wire_event(row, tokens_by_condition, at, venue, mirror)
+                continue
+            identity = row["market"]
+            if identity in closed:
+                continue
+            if venue > at + backtest_engine.MAX_VENUE_LEAD_MS:
+                raise ValueError("盘口交易所时间过度领先接收时间，请核对时钟和接收延迟")
+            if row["event_type"] == "market_resolved":
+                closed.add(identity)
+                if identity in tokens_by_condition:
+                    yield wire_event(row, tokens_by_condition, at, venue, mirror)
+                continue
+            pair = tokens_by_condition.get(identity)
+            if not pair or not pair[0].open:
+                continue
+            event = feed.observe(wire_event(row, tokens_by_condition, at, venue, mirror), row)
+            if event is None:
+                continue
+            archive_events += 1
+            if frame_key is None:
+                yield event
+            else:
+                if len(frame) >= 65_536:
+                    raise ValueError("单个档案消息包含过多行情变更")
+                frame.append(event)
+        if frame:
+            yield from _frame_events(frame, complete)
     if not archive_events:
         raise ValueError("数据中没有任何已登记市场的有效盘口事件")
     while credits:

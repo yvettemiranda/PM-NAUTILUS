@@ -1,26 +1,31 @@
 """Replay time-ordered public market observations through isolated TEST execution."""
 
 import gzip
+import hashlib
 import json
 import sqlite3
 from collections import Counter
 from contextlib import closing, contextmanager
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from nautilus_trader.common.component import TestClock
 from nautilus_trader.model.enums import OrderSide
+from nautilus_trader.model.events import OrderDenied, OrderFilled
 
 from .config import SAFE_INTEGER, SCALE, Preferences, micros, units
 from .order_terms import SUPPORTED_CLOB_TICKS
 from .redemption import RedemptionService
 from .rules import Fees, Token
+from .store import Store
 from .test_runtime import create_runtime
 from .views import portfolio_view
 
 NS_PER_MS = 1_000_000
 CONTROL_MS = 5_000
+MAX_VENUE_LEAD_MS = 1_000
 MINUTE_MS = 60_000
 MAX_WINDOW_MS = 366 * 24 * 60 * MINUTE_MS
 MAX_TIME_MS = 4_102_444_800_000  # 2100-01-01 UTC; stay within native timestamp bounds.
@@ -102,7 +107,8 @@ def _records(source):
                 raise ValueError("回测数据行必须是 JSON 对象")
         except (ValueError, RecursionError) as exc:
             raise ValueError(f"回测数据第 {number} 行无效：{exc}") from exc
-        yield number, row
+        raw = line if isinstance(line, bytes) else line.encode("utf-8")
+        yield number, row, raw.rstrip(b"\r\n") + b"\n"
 
 
 def validate_header(data):
@@ -117,6 +123,8 @@ def validate_header(data):
     status = data.get("coverage", "unknown")
     if status not in ("unknown", "partial", "scoped"):
         raise ValueError("未知的数据覆盖标记")
+    if data.get("evaluationPolicy", "event") not in ("event", "end_of_millisecond"):
+        raise ValueError("未知的行情评估时序")
     notes = data.get("notes", [])
     if type(notes) is not list or len(notes) > 50:
         raise ValueError("数据说明无效")
@@ -168,13 +176,27 @@ def _token(data):
     fees = data["fees"]
     if type(fees) is not dict:
         raise ValueError("市场费率必须为对象")
+    if fees.get("enabled") is True and not {"rate", "exponent"} <= fees.keys():
+        raise ValueError("启用费用时必须明确提供费率 rate 和指数 exponent")
     _integer(fees.get("rate", 0), "市场费率", maximum=SCALE)
     data["fees"] = Fees(**fees)
     return Token(**data)
 
 
 class Replay:
-    def __init__(self, runtime, clock, start, end, coverage, notes, *, checkpoint):
+    def __init__(
+        self,
+        runtime,
+        clock,
+        start,
+        end,
+        coverage,
+        notes,
+        *,
+        checkpoint,
+        evaluation_policy="event",
+        unverifiable_claims=0,
+    ):
         self.runtime = runtime
         self.clock = clock
         self.start = start
@@ -184,6 +206,14 @@ class Replay:
         self.starting_positions = self._open_positions()
         self.baseline_realized = runtime.business["realized"]
         self.checkpoint = checkpoint
+        self.unverifiable_claims = unverifiable_claims
+        self.evaluation_policy = evaluation_policy
+        self.pending_at = None
+        self.pending_unframed = False
+        self.venue_leads = self.max_venue_lead_ms = 0
+        self.order_denied = self.submit_rate_denied = 0
+        self.first_rate_denial = self.last_rate_denial = None
+        self.fill_questions = {}
         self.fill_after_seq = runtime.store.db.execute(
             "SELECT coalesce(max(seq), 0) FROM native_events"
         ).fetchone()[0]
@@ -214,8 +244,26 @@ class Replay:
         self.first_book = self.last_book = None
         self.gap_count = self.ignored_deltas = self.ignored_snapshots = 0
         self.unsupported_ticks = set()
+        self.tick_at = runtime.store.get("unsupported_tick_timestamps", {})
+        self.tick_floor = {}
+        self.ignored_ticks = 0
         self.gap_since_sample = False
         self.events = Counter()
+        # Subscribe only after native checkpoint recovery. Count this run's
+        # denials and freeze UI labels at execution, even within one millisecond.
+        runtime.native.bus.subscribe("events.order.*", self._on_order)
+
+    def _on_order(self, event):
+        if isinstance(event, OrderDenied):
+            self.order_denied += 1
+            if event.reason == "Exceeded MAX_ORDER_SUBMIT_RATE":
+                self.submit_rate_denied += 1
+                self.last_rate_denial = event.ts_event // NS_PER_MS
+                if self.first_rate_denial is None:
+                    self.first_rate_denial = self.last_rate_denial
+        elif isinstance(event, OrderFilled) and len(self.fill_questions) < MAX_FILLS_RETURNED:
+            tid = self.runtime.instrument_tokens[str(event.instrument_id)]
+            self.fill_questions[str(event.id)] = self.runtime.tokens[tid].question[:256]
 
     def _open_positions(self):
         # As on the TEST dashboard, pending redemption is a separate asset.
@@ -227,7 +275,17 @@ class Replay:
         )
 
     def _set_time(self, at):
-        self.clock.set_time(at * NS_PER_MS)
+        # set_time alone never fires the native risk throttler's release
+        # callback. Step through deadlines so callbacks can schedule further
+        # timers using their own time, before the next quote or control pass.
+        target = at * NS_PER_MS
+        while self.clock.timer_count:
+            due = min(self.clock.next_time_ns(name) for name in self.clock.timer_names)
+            if due > target:
+                break
+            for handler in self.clock.advance_time(due):
+                handler.handle()
+        self.clock.set_time(target)
 
     def _start(self):
         self._set_time(self.start)
@@ -244,14 +302,14 @@ class Replay:
         self.runtime.disconnect([token.token_id])
         self.waiting_snapshot.add(token.token_id)
 
-    def _market(self, row):
+    def _market(self, row, venue):
         runtime = self.runtime
         entries = row["tokens"]
         if type(entries) is not list:
             raise ValueError("tokens 必须是数组")
         tokens = [_token(raw) for raw in entries]
         seen = set()
-        for token in tokens:
+        for index, token in enumerate(tokens):
             old = runtime.tokens.get(token.token_id)
             if token.token_id in seen:
                 raise ValueError("同一批市场资料含重复合约")
@@ -267,6 +325,13 @@ class Replay:
             self.market_ids.add(token.market_id)
             if token.condition_id in self.resolved and token.open:
                 raise ValueError("已确认结算的合约不能重新开放")
+            if old and old.tick != token.tick:
+                if not self._accept_tick(old, token.tick, venue):
+                    # A delayed update can still contain a closure or new
+                    # fees. Discard only its superseded price grid.
+                    tokens[index] = token = replace(token, tick=old.tick)
+            elif old is None and token.tick not in SUPPORTED_CLOB_TICKS:
+                self.tick_at[token.token_id] = max(venue, self.tick_at.get(token.token_id, 0))
             if not token.open:
                 self._protect_market(token)
                 self.finalized_tokens.add(token.token_id)
@@ -289,7 +354,6 @@ class Replay:
                 raise ValueError("officialTags 必须是字符串数组")
             tags = [_string(tag, "官方栏目ID") for tag in tags]
         runtime.add_tokens(tokens, tags)
-        runtime.drain()
 
     def _named_token(self, row):
         token_id = _string(row["tokenId"], "tokenId")
@@ -297,9 +361,36 @@ class Replay:
             raise ValueError("盘口或 tick 在市场资料出现前引用了合约")
         return self.runtime.tokens[token_id]
 
-    def _tick_size(self, row):
+    def _accept_tick(self, token, tick, venue, old_tick=None):
+        # Match MarketService._new_tick and _reset_tick_book. At equal
+        # timestamps an unsupported grid wins over any attempted recovery.
+        tid = token.token_id
+        previous = self.tick_at.get(tid, 0)
+        supported = tick in SUPPORTED_CLOB_TICKS
+        if (previous and (venue < previous or (venue == previous and supported))) or (
+            token.tick not in SUPPORTED_CLOB_TICKS
+            and supported
+            and (not previous or not venue or (old_tick is not None and old_tick != token.tick))
+        ):
+            self.ignored_ticks += 1
+            return False
+        self.tick_at[tid] = venue
+        if tick == token.tick:
+            return False
+        if supported:
+            self.tick_floor[tid] = max(venue + 1, self.tick_floor.get(tid, 0))
+        else:
+            self.tick_floor.pop(tid, None)
+        return True
+
+    def _tick_size(self, row, venue):
         token = self._named_token(row)
         tick = _integer(row["tick"], "价格档位", 1, SCALE - 1)
+        old_tick = (
+            _integer(row["oldTick"], "变更前价格档位", 1, SCALE - 1) if "oldTick" in row else None
+        )
+        if not self._accept_tick(token, tick, venue, old_tick):
+            return
         self.runtime.disconnect([token.token_id])
         self.waiting_snapshot.add(token.token_id)
         updated = replace(token, tick=tick)
@@ -314,18 +405,30 @@ class Replay:
         token = self._named_token(row)
         tid = token.token_id
         bids, asks = _levels(row["bids"], "买盘"), _levels(row["asks"], "卖盘")
-        if self.runtime.market_is_unavailable(tid):
+        # A disconnect clears readiness but retains the last accepted venue
+        # clock. A delayed pre-gap snapshot must not re-enable that market.
+        book = self.runtime.books[tid]
+        floor = self.tick_floor.get(tid)
+        if (
+            self.runtime.market_is_unavailable(tid)
+            or venue < book.timestamp
+            or (
+                floor is not None
+                and (
+                    venue < floor
+                    or any(p % token.tick for side in (bids, asks) for p, q in side if q)
+                )
+            )
+        ):
             self.ignored_snapshots += 1
-            return
-        revision = self.runtime.books[tid].revision
-        self.runtime.book(tid, bids, asks, venue)
-        if self.runtime.books[tid].revision == revision:
-            self.ignored_snapshots += 1
-            return
+            return False
+        self.runtime.book(tid, bids, asks, venue, drain=False)
+        self.tick_floor.pop(tid, None)
         self.book_ids.add(tid)
         self.waiting_snapshot.discard(tid)
         self.first_book = at if self.first_book is None else self.first_book
         self.last_book = at
+        return True
 
     def _deltas(self, changes, venue, at):
         runtime = self.runtime
@@ -336,6 +439,11 @@ class Replay:
                 raise ValueError("盘口增量必须是对象")
             if "bidCovered" in change or "invalidGrid" in change:
                 raise UnsupportedReplayFormat()
+            if "atMs" in change:
+                _integer(change["atMs"], "增量 atMs 必须与整帧一致", at, at)
+            if "venueMs" in change:
+                frame_ms = venue // NS_PER_MS
+                _integer(change["venueMs"], "增量 venueMs 必须与整帧一致", frame_ms, frame_ms)
             token = self._named_token(change)
             tid = token.token_id
             side = change["side"]
@@ -351,6 +459,7 @@ class Replay:
             if not book.delta(side, levels, venue):
                 self.ignored_deltas += 1
                 continue
+            book._observed_ns = at * NS_PER_MS
             runtime.checkpoint_shadow(tid, previous)
             runtime.native.feed_delta(token, book, side, levels)
             runtime.dirty.add(runtime.cycle_id(token))
@@ -392,7 +501,7 @@ class Replay:
         if condition in self.resolved:
             if self.resolved[condition] != payout:
                 raise ValueError("同一市场的确认结算结果冲突")
-            return
+            return False
         self.resolved[condition] = payout
         updated = [replace(runtime.tokens[tid], open=False) for tid in tokens]
         for token in updated:
@@ -405,8 +514,14 @@ class Replay:
         claim = runtime.business["claims"].get(condition)
         if claim is not None:
             # A public result confirms the receivable, never its cash availability.
-            self.redemption._save_claim(claim, dict(claim, state="CONFIRMED"))
-        runtime.drain()
+            self._confirm(claim)
+        return True
+
+    def _confirm(self, claim):
+        change = dict(claim, state="CONFIRMED")
+        if "identified_at_ns" in claim:
+            change["confirmed_at_ns"] = self.runtime.now
+        self.redemption._save_claim(claim, change)
 
     def _credit(self, row, at):
         """Use the observed availability time and the simulated account's own rights."""
@@ -441,10 +556,28 @@ class Replay:
         if self.started and at == self.next_tick:
             self._control_tick()
         if claim["state"] == "IDENTIFIED":
-            self.redemption._save_claim(claim, dict(claim, state="CONFIRMED"))
+            self._confirm(claim)
         runtime.settlement_fill(claim)
         if runtime.business["claims"][condition]["state"] != "CREDITED":
             raise ValueError("结算到账未完成，无法继续回测")
+
+    def _venue_time(self, row, at):
+        venue = _integer(row.get("venueMs", at), "盘口时间", maximum=MAX_TIME_MS)
+        lead = venue - at
+        if lead > MAX_VENUE_LEAD_MS:
+            raise ValueError(f"venueMs 领先接收时间 atMs 超过 {MAX_VENUE_LEAD_MS} 毫秒")
+        if lead > 0:
+            self.venue_leads += 1
+            self.max_venue_lead_ms = max(self.max_venue_lead_ms, lead)
+        return venue * NS_PER_MS
+
+    def _flush(self):
+        if self.pending_at is not None:
+            self.pending_at = None
+            self.pending_unframed = False
+            self.runtime.drain()
+            if self.runtime.faulted:
+                raise ValueError("回测账本发生错误")
 
     def event(self, row, at):
         kind = row["type"]
@@ -470,25 +603,39 @@ class Replay:
         ):
             raise UnsupportedReplayFormat()
         self._set_time(at)
+        evaluate = False
+        frame_complete = row.get("frameComplete", False)
+        if "frameComplete" in row and (kind != "delta_batch" or type(frame_complete) is not bool):
+            raise ValueError("frameComplete 仅适用于 delta_batch，必须为布尔值")
         if kind == "market":
-            self._market(row)
+            self._market(row, self._venue_time(row, at))
+            evaluate = True
         elif kind == "book":
-            venue = _integer(row.get("venueMs", at), "盘口时间", maximum=MAX_TIME_MS)
-            self._book(row, at, venue * NS_PER_MS)
+            evaluate = self._book(row, at, self._venue_time(row, at))
         elif kind in ("delta", "delta_batch"):
-            venue = _integer(row.get("venueMs", at), "盘口时间", maximum=MAX_TIME_MS)
-            self._deltas(row["changes"] if kind == "delta_batch" else [row], venue * NS_PER_MS, at)
-            self.runtime.drain()
+            venue = self._venue_time(row, at)
+            self._deltas(row["changes"] if kind == "delta_batch" else [row], venue, at)
+            evaluate = True
         elif kind == "gap":
             self._gap(row)
         elif kind == "tick":
-            self._tick_size(row)
+            self._tick_size(row, self._venue_time(row, at))
         elif kind == "settlement":
-            self._settle(row)
+            evaluate = self._settle(row)
         elif kind == "settlement_credit":
+            # Never use later credit to fund an earlier quote in this bucket.
+            self._flush()
             self._credit(row, at)
         else:
             raise ValueError("不支持的回测事件类型")
+        if evaluate:
+            self.pending_at = at
+            # A verified frame cannot complete an unrelated fragment in this
+            # millisecond. drain() evaluates every dirty market together.
+            if kind in ("book", "delta", "delta_batch") and not frame_complete:
+                self.pending_unframed = True
+            if self.evaluation_policy == "event" or (frame_complete and not self.pending_unframed):
+                self._flush()
         self.events[kind] += 1
         if self.runtime.faulted:
             raise ValueError("回测账本发生错误")
@@ -520,6 +667,8 @@ class Replay:
 
     def advance_before(self, at):
         """Run scheduled work strictly before the next observation timestamp."""
+        if self.pending_at is not None and self.pending_at < at:
+            self._flush()
         # Finish the initial millisecond before trading on warm-up data.
         # A gap, close or replacement snapshot at the boundary takes effect
         # before the first candidate pass. With no warm-up books the original
@@ -565,7 +714,7 @@ class Replay:
                     "eventId": token.event_id,
                     "conditionId": token.condition_id,
                     "marketId": token.market_id,
-                    "question": token.question[:256],
+                    "question": self.fill_questions[str(event.id)],
                     "outcome": token.direction,
                     "side": side,
                     "kind": intent["kind"],
@@ -606,14 +755,31 @@ class Replay:
             )
         if self.unmatched_credits:
             notes.append(f"{self.unmatched_credits} 条到账记录没有对应的模拟持仓，未增加现金。")
+        if self.unverifiable_claims:
+            notes.append(
+                f"起点备份有 {self.unverifiable_claims} 笔旧应收缺少观测时间，"
+                "无法验证其在回测开始时已知。"
+            )
+        if self.venue_leads:
+            notes.append(
+                f"{self.venue_leads} 条盘口的场所时钟领先接收时间，"
+                f"最大 {self.max_venue_lead_ms} 毫秒，按接收时间回放。"
+            )
+        if self.order_denied:
+            notes.append(
+                f"原生风控拒单 {self.order_denied} 次，其中提交频率超限 {self.submit_rate_denied} 次。"
+            )
         incomplete = (
             pending
+            or self.unverifiable_claims
             or self.gap_count
             or self.waiting_snapshot - self.finalized_tokens
             or unpriced
             or missing
             or self.unsupported_ticks
             or self.ignored_deltas
+            or self.ignored_snapshots
+            or self.ignored_ticks
             or self.first_book > self.start
         )
         status = "partial" if incomplete else self.coverage
@@ -629,6 +795,15 @@ class Replay:
             "coverage": {
                 "status": status,
                 "notes": notes,
+                "evaluationPolicy": self.evaluation_policy,
+                "candidateBatchNs": self.runtime.CANDIDATE_BATCH_NS,
+                "orderDeniedCount": self.order_denied,
+                "submitRateDeniedCount": self.submit_rate_denied,
+                "firstSubmitRateDeniedAtMs": self.first_rate_denial,
+                "lastSubmitRateDeniedAtMs": self.last_rate_denial,
+                "venueLeadCount": self.venue_leads,
+                "maxVenueLeadMs": self.max_venue_lead_ms,
+                "unverifiableClaimCount": self.unverifiable_claims,
                 "settlementCreditPolicy": "observed_only",
                 "unmatchedCreditCount": self.unmatched_credits,
                 "marketCount": len(self.market_ids),
@@ -641,6 +816,7 @@ class Replay:
                 "explicitGapCount": self.gap_count,
                 "ignoredDeltaCount": self.ignored_deltas,
                 "ignoredSnapshotCount": self.ignored_snapshots,
+                "ignoredTickCount": self.ignored_ticks,
                 "unsupportedTickTokenCount": len(self.unsupported_ticks),
                 "unpricedPointCount": unpriced,
                 "eventCounts": dict(self.events),
@@ -678,7 +854,78 @@ def checked_backup(path):
     return path
 
 
-def _copy_checkpoint(path, target, as_of_ms, requested_preferences, starting_cash):
+def _checkpoint_times(source, as_of_ms):
+    """Check observable state, not scheduled dates such as a market's close."""
+    cutoff = as_of_ms * NS_PER_MS
+    instant = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(milliseconds=as_of_ms)
+
+    def check(value, label):
+        if value is None:
+            return
+        if type(value) is not int or value < 0:
+            raise ValueError(f"备份中的{label}时间无效")
+        if value > cutoff:
+            raise ValueError(f"备份包含晚于回测起点的{label}")
+
+    for key, raw in source.execute(
+        "SELECT key, value FROM meta WHERE key IN ('scan', 'unsupported_tick_timestamps')"
+    ):
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("备份中的行情时间记录无效")
+        if key == "unsupported_tick_timestamps":
+            for timestamp in data.values():
+                check(timestamp, "价格档位记录")
+        else:
+            for name, value in data.items():
+                observed_at = (
+                    name.startswith("last") and name.endswith("At")
+                ) or name == "serviceErrorClearedAt"
+                if observed_at and value is not None:
+                    if not isinstance(value, str):
+                        raise ValueError("备份中的行情扫描时间无效")
+                    observed = datetime.fromisoformat(value)
+                    if observed.tzinfo is None:
+                        raise ValueError("备份中的行情扫描时间缺少时区")
+                    if observed > instant:
+                        raise ValueError("备份包含晚于回测起点的行情扫描")
+    if source.execute(
+        "SELECT 1 FROM books WHERE json_extract(payload,'$.timestamp') > ? LIMIT 1",
+        (cutoff,),
+    ).fetchone():
+        raise ValueError("备份包含晚于回测起点的盘口快照")
+    if source.execute(
+        "SELECT 1 FROM intents WHERE json_extract(payload,'$.created') > ? LIMIT 1",
+        (cutoff,),
+    ).fetchone():
+        raise ValueError("备份包含晚于回测起点的订单意图")
+    business = Store.read_business(source)
+    for target in business["targets"].values():
+        check(target.get("created"), "卖出目标")
+    for cycle in business["cycles"].values():
+        stop = cycle["stop"]
+        check(stop.get("first_ns"), "止损观测")
+        check(stop.get("last_ns"), "止损观测")
+    unverifiable = 0
+    for claim in business["claims"].values():
+        identified = claim.get("identified_at_ns")
+        confirmed = claim.get("confirmed_at_ns")
+        check(identified, "结算识别")
+        check(confirmed, "结算确认")
+        if identified is not None and confirmed is not None and confirmed < identified:
+            raise ValueError("备份中结算确认早于识别时间")
+        # For a completed legacy claim the native settlement fill already
+        # places it before the cutoff. Pending legacy claims have no such proof.
+        if claim["state"] != "CREDITED" and (
+            identified is None or (claim["state"] == "CONFIRMED" and confirmed is None)
+        ):
+            unverifiable += 1
+    return unverifiable
+
+
+def _copy_checkpoint(
+    path, target, as_of_ms, requested_preferences, starting_cash, *, allow_unverifiable_claims
+):
     path = checked_backup(path)
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as source:
         meta = {
@@ -716,8 +963,12 @@ def _copy_checkpoint(path, target, as_of_ms, requested_preferences, starting_cas
             ).fetchone()
         ):
             raise ValueError("备份包含晚于回测起点的收益采样")
+        unverifiable = _checkpoint_times(source, as_of_ms)
+        if unverifiable and not allow_unverifiable_claims:
+            raise ValueError("备份中旧应收缺少观测时间，无法验证其在回测起点已知")
         with closing(sqlite3.connect(target)) as isolated:
             source.backup(isolated)
+    return unverifiable
 
 
 def run_backtest(
@@ -731,14 +982,22 @@ def run_backtest(
     checkpoint=None,
     checkpoint_at_ms=None,
     ledger_max_bytes=None,
+    candidate_batch_ns=0,
+    allow_unverifiable_claims=False,
 ):
     """Stream observed NDJSON through a scratch ledger, optionally from a TEST backup."""
     records = _records(source)
-    _, row = next(records, (0, {}))
+    _, row, head = next(records, (0, {}, b""))
+    # Bind exported results to the actual uncompressed input prefix. Hashing
+    # a later record would make an unchanged earlier window look different.
+    digest = hashlib.sha256(head)
     try:
         label, data_start, data_end, coverage, notes = validate_header(row)
     except (KeyError, ValueError) as exc:
         raise ValueError(f"回测数据头无效：{exc}") from exc
+    _integer(candidate_batch_ns, "候选批次间隔（纳秒）", maximum=10_000_000_000)
+    if type(allow_unverifiable_claims) is not bool:
+        raise ValueError("允许无法核验的旧应收必须为布尔值")
     start = data_start if start_ms is None else _integer(start_ms, "开始时间", data_start, data_end)
     end = data_end if end_ms is None else _integer(end_ms, "结束时间", start + 1, data_end)
     if not start < end <= start + MAX_WINDOW_MS:
@@ -751,10 +1010,19 @@ def run_backtest(
     clock.set_time((data_start if checkpoint is None else start) * NS_PER_MS)
     with TemporaryDirectory(prefix="pm-backtest-", dir=workspace) as scratch:
         ledger = Path(scratch) / "state.sqlite"
+        unverifiable = 0
         if checkpoint is not None:
-            _copy_checkpoint(checkpoint, ledger, start, preferences, starting_cash)
+            unverifiable = _copy_checkpoint(
+                checkpoint,
+                ledger,
+                start,
+                preferences,
+                starting_cash,
+                allow_unverifiable_claims=allow_unverifiable_claims,
+            )
         runtime = create_runtime(ledger, clock=clock)
         try:
+            runtime.CANDIDATE_BATCH_NS = candidate_batch_ns
             if ledger_max_bytes is not None:
                 page_size = runtime.store.db.execute("PRAGMA page_size").fetchone()[0]
                 max_bytes = _integer(ledger_max_bytes, "回测账本字节限制", page_size)
@@ -773,13 +1041,16 @@ def run_backtest(
                 coverage,
                 notes,
                 checkpoint=checkpoint,
+                evaluation_policy=row.get("evaluationPolicy", "event"),
+                unverifiable_claims=unverifiable,
             )
             previous = data_start
-            for number, record in records:
+            for number, record, raw in records:
                 try:
                     at = _integer(record["atMs"], "观测时间", previous, data_end)
                     if at > end:
                         break
+                    digest.update(raw)
                     previous = at
                     if checkpoint is not None and at < start:
                         continue
@@ -787,6 +1058,8 @@ def run_backtest(
                     replay.event(record, at)
                 except (KeyError, TypeError, ValueError) as exc:
                     raise ValueError(f"回测数据第 {number} 行无效：{exc}") from exc
-            return replay.result(label)
+            result = replay.result(label)
+            result["coverage"]["inputPrefixSha256"] = digest.hexdigest()
+            return result
         finally:
             runtime.close()

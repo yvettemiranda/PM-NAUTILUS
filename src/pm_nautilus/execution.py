@@ -63,15 +63,25 @@ class TestExecution(ExecutionClient):
             raise ValueError("没有本程序的持久提交意图")
         t = self.owner.tokens[intent["token_id"]]
         b = self.owner.books[t.token_id]
+        # The SDK timestamps each event's construction separately. Sampling
+        # once for the entire order used to backdate fills before OrderUpdated.
+        # Only the simulated clock is used, so replay never reads wall time.
+        submitted = self._clock.timestamp_ns()
+        last_event = submitted
+
+        def next_time():
+            nonlocal last_event
+            last_event = max(last_event, self._clock.timestamp_ns())
+            return last_event
+
         common = dict(
             strategy_id=o.strategy_id,
             instrument_id=o.instrument_id,
             client_order_id=o.client_order_id,
-            ts_event=self._clock.timestamp_ns(),
         )
-        self.generate_order_submitted(**common)
+        self.generate_order_submitted(ts_event=submitted, **common)
         common["venue_order_id"] = VenueOrderId(f"TEST-{o.client_order_id}")
-        self.generate_order_accepted(**common)
+        self.generate_order_accepted(ts_event=next_time(), **common)
         if intent["kind"] == "SETTLEMENT":
             from .rules import Fill, cost
 
@@ -109,7 +119,7 @@ class TestExecution(ExecutionClient):
                 batches = sell_batches(b.bid.available(), [target], t.min_size, t.fees)
                 fills = [f for batch in batches for f in batch.fills]
         if o.is_quote_quantity and fills:
-            now = self._clock.timestamp_ns()
+            now = next_time()
             self._send_order_event(
                 OrderUpdated(
                     trader_id=o.trader_id,
@@ -137,8 +147,17 @@ class TestExecution(ExecutionClient):
                 "pm_kind": intent["kind"],
                 "pm_generation": intent["generation"],
             }
+            if self.owner.mode == "TEST":
+                info["pm_submitted_ns"] = submitted
+                info["pm_decision_ns"] = intent["created"]
+                if intent["kind"] != "SETTLEMENT":
+                    info["pm_book_ns"] = b.timestamp
+                    observed = getattr(b, "_observed_ns", None)
+                    if observed is not None:
+                        info["pm_book_observed_ns"] = observed
             self.generate_order_filled(
                 **common,
+                ts_event=next_time(),
                 venue_position_id=None,
                 trade_id=TradeId(sha256(f"{o.client_order_id}-{index}".encode()).hexdigest()[:32]),
                 order_side=o.side,
@@ -151,7 +170,7 @@ class TestExecution(ExecutionClient):
                 info=info,
             )
         if not o.is_closed:
-            self.generate_order_canceled(**common)
+            self.generate_order_canceled(ts_event=next_time(), **common)
         if self.owner.mode == "TEST":
             self.account()
             observer = getattr(self.owner, "depth_observer", None)

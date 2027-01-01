@@ -17,7 +17,7 @@ from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from .config import Preferences, units
+from .config import Preferences, candidate_batch_ns, units
 from .backtest_web import BacktestService, backtest_router
 from .depth_observer import DepthObserver
 from .test_market import TestMarketHub as PublicMarketHub
@@ -76,16 +76,13 @@ def _apply_pacing(env):
         market_module.DISCOVERY_SECONDS = value
     batch = env.get("PM_CANDIDATE_BATCH_SECONDS")
     if batch:
-        value = float(batch)
-        if not 0 <= value <= 10:
-            raise ValueError("PM_CANDIDATE_BATCH_SECONDS 须为 0–10")
-        StrategyRuntime.CANDIDATE_BATCH_NS = int(value * 1_000_000_000)
+        StrategyRuntime.CANDIDATE_BATCH_NS = candidate_batch_ns(batch)
+    return StrategyRuntime.CANDIDATE_BATCH_NS
 
 
 def create_app(data_dir=None, public_data=True, test_clock=None):
     root = Path(data_dir or os.getenv("PM_DATA_DIR", "runtime"))
-    backtests = BacktestService(root)
-    _apply_pacing(os.environ)
+    backtests = BacktestService(root, candidate_batch_ns=_apply_pacing(os.environ))
     password = os.getenv("PM_UI_PASSWORD", "")
     allowed = set(os.getenv("PM_ALLOWED_HOSTS", "localhost,127.0.0.1,::1,testserver").split(","))
     if password and len(password) < 16:
@@ -1430,6 +1427,7 @@ def create_app(data_dir=None, public_data=True, test_clock=None):
         return {
             "preferences": preferences.model_dump(mode="json"),
             "initialCash": units(store.get("initial_capital", 100_000_000)),
+            "candidateBatchNs": backtests.candidate_batch_ns,
         }
 
     app.include_router(backtest_router(backtests, backtest_defaults))

@@ -29,6 +29,7 @@ def main():
                 stream,
                 preferences=args["preferences"],
                 starting_cash=args["initialCash"],
+                candidate_batch_ns=args.get("candidateBatchNs", 0),
                 start_ms=args["startMs"],
                 end_ms=args["endMs"],
                 workspace=root,

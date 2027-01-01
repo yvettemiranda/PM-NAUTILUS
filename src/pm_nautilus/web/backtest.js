@@ -331,7 +331,8 @@ function handleJob(job) {
     if (job.status === "completed" && job.result) {
       remember(job.id);
       showResult(job.result, job.id, jobSourceId);
-      setMessage(status, "回测完成。");
+      const denied = job.result.coverage?.orderDeniedCount ?? 0;
+      setMessage(status, denied ? `回测完成，风控拒绝 ${count(denied)} 次下单。请先核对数据覆盖与拒单记录。` : "回测完成。", denied > 0);
     } else {
       remember(null);
       setMessage(status, job.status === "cancelled" ? "回测已取消。" : job.error || "回测失败，服务器没有提供结果。", job.status !== "cancelled");
@@ -428,6 +429,9 @@ function addElement(parent, tag, content, className) {
 function showResult(value, id, sourceId) {
   const sameWindow = result?.id !== id && result?.value &&
     ["startMs", "endMs", "startingCash"].every((key) => result.value[key] === value[key]) &&
+    result.value.coverage?.inputPrefixSha256 === value.coverage?.inputPrefixSha256 &&
+    result.value.coverage?.candidateBatchNs === value.coverage?.candidateBatchNs &&
+    result.value.coverage?.evaluationPolicy === value.coverage?.evaluationPolicy &&
     sourceId && result.sourceId === sourceId;
   if (sameWindow) comparison = result.value;
   else if (result?.id !== id) comparison = null;
@@ -456,6 +460,11 @@ function showResult(value, id, sourceId) {
     `${coverageText(cov)} · ${count(cov.marketCount)} 个市场 · ${count(cov.bookTokenCount)} 个结果有盘口 · ${count(cov.explicitGapCount)} 处已标记缺口 · ${count(cov.unpricedPointCount)} 个未估值采样点`;
   const notes = $("backtest-coverage-notes");
   notes.replaceChildren();
+  if (Number.isSafeInteger(cov.candidateBatchNs)) {
+    const pacing = cov.candidateBatchNs ? `每 ${cov.candidateBatchNs / 1e9} 秒分批检查新候选` : "逐事件检查新候选";
+    const policy = cov.evaluationPolicy === "end_of_millisecond" ? "同毫秒行情合并评估" : "按行情包事件顺序评估";
+    addElement(notes, "li", `${pacing}，${policy}。已有持仓继续随行情评估。`);
+  }
   if (cov.firstBookAtMs > value.startMs) addElement(notes, "li", `首个有效盘口晚于回测起点，出现于 ${dateText(cov.firstBookAtMs, preciseTime)}（北京时间）。`);
   if (cov.missingBookTokenCount) addElement(notes, "li", `${count(cov.missingBookTokenCount)} 个结果缺少盘口快照。`);
   if (cov.waitingSnapshotTokenCount) addElement(notes, "li", `回测结束时，${count(cov.waitingSnapshotTokenCount)} 个结果仍在等待新的盘口快照。`);

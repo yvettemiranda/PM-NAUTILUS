@@ -107,8 +107,8 @@ def test_equity_comparison_never_values_gaps_or_interpolates():
         "fills": [],
         "summary": {"fillCount": 0, "fillsTruncated": False},
         "equity": [
-            {"atMs": START, "total": "5", "pnl": "4"},
-            {"atMs": START + 60_000, "total": "6", "pnl": "5"},
+            {"atMs": START + 6_000, "total": "5", "pnl": "4"},
+            {"atMs": START + 64_000, "total": "6", "pnl": "5"},
             {"atMs": START + 120_000, "total": "7", "pnl": "6"},
         ],
     }
@@ -153,3 +153,72 @@ def test_only_matching_confirmed_receipts_are_exported_for_replay(tmp_path):
     summary = export_observed(path, START, window_end)
     assert summary["settlementCredits"] == [] and summary["unverifiedSettlementCount"] == 1
     assert summary["fills"] == observed["fills"]
+
+
+def test_equity_matching_is_causal_with_exact_zero_tolerance():
+    window = dict(
+        startMs=START, endMs=END, fills=[], summary={"fillCount": 0, "fillsTruncated": False}
+    )
+    observed = dict(
+        window,
+        schema=COMPARISON_SCHEMA,
+        equity=[
+            {"atMs": START + 10, "total": "2", "pnl": None},
+            {"atMs": START + 11, "total": "3", "pnl": None},
+            {"atMs": START + 15, "total": "4", "pnl": "2"},
+        ],
+    )
+    result = dict(
+        window,
+        status="completed",
+        equity=[
+            {"atMs": START + 9, "total": "5", "pnl": "1"},
+            {"atMs": START + 10, "total": "3", "pnl": "1"},
+            {"atMs": START + 14, "total": "7", "pnl": "1"},
+        ],
+    )
+    exact = compare(result, observed, tolerance_ms=0)["equityComparison"]
+    assert exact["pairedValuedSamples"] == 1
+    assert exact["replaySamplesWithoutNearbyObservation"] == 2
+    assert exact["pairedPnlSamples"] == 0
+    assert exact["meanAbsolutePnlDelta"] is None
+    near = compare(result, observed, tolerance_ms=10)["equityComparison"]
+    assert near["replaySamplesWithoutNearbyObservation"] == 1
+    assert near["pairedValuedSamples"] == near["valuedPairsWithoutPnl"] == 2
+    assert near["maxObservedMatchSkewMs"] == 3
+
+
+def test_exact_pairs_do_not_hide_reordering_or_accounting_differences():
+    buy = dict(
+        atMs=START,
+        tokenId="1",
+        side="BUY",
+        kind="BUY",
+        price="0.02",
+        quantity="10",
+        fee="0",
+        amount="0.2",
+    )
+    paid = buy | dict(side="SELL", kind="SETTLEMENT", price="1", amount="10")
+    window = dict(
+        startMs=START,
+        endMs=END,
+        fills=[buy, paid],
+        summary={"fillCount": 2, "fillsTruncated": False},
+    )
+    actual = window | dict(schema=COMPARISON_SCHEMA)
+    run = window | dict(status="completed", fills=[paid, buy])
+    report = compare(run, actual)
+    assert report["exactMatches"] == 2
+    assert not report["fillFlowComparison"]["sameOrderedFills"]
+    run["fills"] = [
+        buy | {"quantity": "9", "amount": "0.19", "fee": "0.01"},
+        paid | {"amount": "8"},
+    ]
+    flows = compare(run, actual)["fillFlowComparison"]
+    assert flows["tokenQuantityDeltaExamples"] == {"1": "-1"}
+    assert flows["feeDelta"] == "0.01"
+    assert flows["settlementCreditDelta"] == "-2"
+    assert flows["netCashFlowDelta"] == "-1.99"
+    run["summary"] = {"fillCount": 3, "fillsTruncated": True}
+    assert compare(run, actual)["fillFlowComparison"] is None

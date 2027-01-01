@@ -964,6 +964,9 @@ class RedemptionService:
             "generation": r.store.generation,
             "error": None,
         }
+        if r.mode == "TEST":
+            # Backup provenance only. Never manufacture dates for legacy claims.
+            claim["identified_at_ns"] = r.now
         if version != "v1":
             claim["protocol_version"] = version
         targets = r.business["targets"]
@@ -998,7 +1001,7 @@ class RedemptionService:
             if claim["state"] == "IDENTIFIED":
                 # Separate observable step; no cash yet. Failed persistence
                 # must leave both projections in the original state.
-                self._save_claim(claim, dict(claim, state="CONFIRMED"))
+                self._save_claim(claim, dict(claim, state="CONFIRMED", confirmed_at_ns=r.now))
                 return
             r.settlement_fill(claim)
             return

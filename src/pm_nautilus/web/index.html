@@ -6,14 +6,14 @@
     <meta name="color-scheme" content="light" />
     <title>PM-NAUTILUS</title>
     <meta name="description" content="PM-NAUTILUS TEST and LIVE trading account interface." />
-    <link rel="stylesheet" href="/styles.css?v=20261231" />
+    <link rel="stylesheet" href="/styles.css?v=2027010201" />
   </head>
   <body>
     <main class="app-shell">
       <h1 class="sr-only">PM-NAUTILUS</h1>
 
       <header class="topbar">
-        <span class="brand">PM / NAUTILUS</span>
+        <span class="brand"><svg viewBox="0 0 36 36" fill="none" aria-hidden="true"><circle cx="18" cy="18" r="17" fill="currentColor"/><path d="M18 33.5A15.5 15.5 0 1 1 33.5 18a10.8 10.8 0 0 1-21.6 0 7.3 7.3 0 0 1 14.6 0 4.5 4.5 0 0 1-9 0 2.3 2.3 0 0 1 4.6 0" stroke="white" stroke-width="1.75" stroke-linecap="round"/><path d="M3 16l9 2M6 8l8.5 4.5M14 3l3.5 8M23 3l-1.3 8.5M31 9l-6 4.5M33 17l-6.5.5M5 25l8-2M11 32l6-5" stroke="white" stroke-width="1.4"/></svg>PM / NAUTILUS</span>
         <span id="live-run-indicator" class="live-run-indicator" role="status" aria-live="polite">LIVE 状态未确认</span>
         <div class="topbar-actions">
           <div class="account-controls" role="group" aria-label="交易模式">
@@ -32,7 +32,7 @@
       <section id="live-wallet-panel" class="wallet-panel" aria-labelledby="wallet-title" hidden>
         <div class="wallet-heading"><h2 id="wallet-title">实盘钱包</h2><div class="wallet-heading-actions"><span id="wallet-state" class="wallet-state">读取中</span><button id="wallet-refresh" class="wallet-text-button" type="button">刷新状态</button></div></div>
         <p id="wallet-message" class="wallet-message" role="status" aria-live="polite"></p>
-        <p id="wallet-transport-warning" class="warning" hidden>请先通过 <abbr>HTTPS</abbr> 打开此页面，再输入钱包信息。</p>
+        <p id="wallet-transport-warning" class="warning" hidden>请使用 <abbr>HTTPS</abbr> 后再输入钱包信息。</p>
         <div id="wallet-account" class="wallet-account" hidden></div>
 
         <form id="wallet-import-form" class="wallet-form" autocomplete="off" hidden>
@@ -48,14 +48,14 @@
           <button id="wallet-reveal" class="wallet-text-button" type="button" aria-pressed="false">显示输入</button>
           <label class="wallet-field"><span>Polymarket 资金钱包地址</span><input id="wallet-public-address" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="留空自动查找已有 Safe 账户" /></label>
           <details id="wallet-advanced" class="wallet-advanced">
-            <summary>高级选项（一般不用填写）</summary>
+            <summary>高级选项</summary>
             <label class="wallet-field"><span>助记词额外密码</span><input id="wallet-mnemonic-passphrase" type="password" data-wallet-secret autocomplete="new-password" /></label>
             <label class="wallet-field"><span>钱包账户序号</span><input id="wallet-account-index" type="number" min="0" step="1" value="0" inputmode="numeric" /></label>
           </details>
           <label class="wallet-field"><span>设置解锁密码</span><input id="wallet-vault-password" type="password" data-wallet-secret autocomplete="new-password" required /></label>
-          <label class="wallet-field"><span>再输入一次解锁密码</span><input id="wallet-vault-confirm" type="password" data-wallet-secret autocomplete="new-password" required /></label>
+          <label class="wallet-field"><span>确认解锁密码</span><input id="wallet-vault-confirm" type="password" data-wallet-secret autocomplete="new-password" required /></label>
           <button id="wallet-import" class="button primary" type="submit">保存并连接钱包</button>
-          <p class="wallet-help">钱包内容只发送到当前服务器并加密保存。请勿发到聊天或 GitHub。</p>
+          <p class="wallet-help">钱包信息仅发送到本服务器并加密保存。请勿分享密钥。</p>
         </form>
 
         <form id="wallet-unlock-form" class="wallet-form" autocomplete="off" hidden>
@@ -76,18 +76,18 @@
         <details id="wallet-transfer" class="wallet-transfer">
           <summary>钱包备份与管理</summary>
           <form id="wallet-backup-form" class="wallet-form" autocomplete="off" hidden>
-            <p class="wallet-help">下载加密钱包与 LIVE 交易账本。请妥善保存下载文件和解锁密码。</p>
+            <p class="wallet-help">含钱包和 LIVE 账本。请保管好备份和密码。</p>
             <label class="wallet-field"><span>解锁密码</span><input id="wallet-backup-password" type="password" data-wallet-secret autocomplete="new-password" required /></label>
             <button id="wallet-backup" class="button secondary" type="submit">下载加密备份</button>
           </form>
           <form id="wallet-restore-form" class="wallet-form" autocomplete="off" hidden>
-            <p class="wallet-help">仅可恢复到空白 LIVE 账本。恢复后须重新解锁、检查账户并手动启用。</p>
+            <p class="wallet-help">仅限空白 LIVE 账本。恢复后须解锁、检查账户并手动启用。</p>
             <label class="wallet-field"><span>备份文件</span><input id="wallet-restore-file" type="file" accept=".pmnb,application/octet-stream" required /></label>
             <label class="wallet-field"><span>解锁密码</span><input id="wallet-restore-password" type="password" data-wallet-secret autocomplete="new-password" required /></label>
             <button id="wallet-restore" class="button secondary" type="submit">恢复加密备份</button>
           </form>
           <form id="wallet-remove-form" class="wallet-form" autocomplete="off" hidden>
-            <p class="wallet-help">接错钱包且尚无实盘交易时，可清除本服务器保存的钱包后重新输入。</p>
+            <p class="wallet-help">仅限无实盘交易的钱包。清除后需重新输入。</p>
             <label class="wallet-field"><span>解锁密码</span><input id="wallet-remove-password" type="password" data-wallet-secret autocomplete="new-password" required /></label>
             <button id="wallet-remove" class="button danger" type="submit">清除当前钱包</button>
           </form>
@@ -115,7 +115,7 @@
                 </label>
               </div>
               <div id="category-options" class="chip-options" aria-label="选择市场类别"></div>
-              <p id="category-note" class="field-note">与 Polymarket 栏目同步。</p>
+              <p id="category-note" class="field-note">同步 Polymarket 栏目</p>
             </fieldset>
 
             <fieldset class="config-block">
@@ -127,7 +127,7 @@
                 <label><input id="include-independent-multi-markets" type="checkbox" aria-describedby="market-type-note" /><span>纳入独立多市场事件</span></label>
                 <label><input id="include-augmented-neg-risk" type="checkbox" aria-describedby="market-type-note" /><span>纳入扩展负风险事件</span></label>
               </div>
-              <p id="market-type-note" class="field-note">独立多市场事件按各二元市场分别计算预算。扩展负风险事件仅纳入已命名的具体结果。仍按已选类型、栏目和交易条件筛选。</p>
+              <p id="market-type-note" class="field-note">独立多市场事件按各二元市场分别计算预算。扩展负风险事件仅选已命名的具体结果。</p>
             </fieldset>
 
             <div class="config-block">
@@ -165,17 +165,17 @@
                   </span>
                 </label>
               </div>
-              <p class="field-note">含上下限，步长 0.1¢。</p>
+              <p class="field-note">含上下限，步长 0.1¢</p>
               <div class="check-options">
                 <label><input id="buy-best-level-only" type="checkbox" aria-describedby="buy-best-level-note" /><span>仅买最低卖价一档</span></label>
               </div>
-              <p id="buy-best-level-note" class="field-note">以当前最低卖价为限价，深度不足时可部分成交。</p>
+              <p id="buy-best-level-note" class="field-note">深度不足时可部分成交。</p>
             </div>
 
             <div class="config-block target-formula-block">
               <div class="subsection-heading">
-                <span>目标卖价公式</span>
-                <small>后续新买入生效</small>
+                <span>目标卖价</span>
+                <small>仅限新买入</small>
               </div>
               <output
                 id="target-sell-formula"
@@ -216,7 +216,7 @@
                   </span>
                 </label>
               </div>
-              <p class="field-note">按市场最小价格步长向上取整，上限 99¢；不改已有卖单。</p>
+              <p class="field-note">按最小价位向上取整，最高 99¢。</p>
             </div>
 
             <div class="range-fields config-block">
@@ -280,7 +280,7 @@
             <div class="test-settings config-block">
               <div class="subsection-heading">
                 <span id="settings-mode">TEST 设置</span>
-                <small>按当前模式独立保存</small>
+                <small>按模式保存</small>
               </div>
               <div class="money-fields">
                 <label class="field">
@@ -298,11 +298,11 @@
                   </span>
                 </label>
               </div>
-              <p class="field-note">首笔成交后固定本轮预算；买入手续费以 pUSD 另付并计入预算。交易所市价买单最低 1U，扣除手续费后不足 1U 的买入不会下单。</p>
+              <p class="field-note">首笔成交锁定预算，含另付的 pUSD 手续费。扣费后不足 1 U 不下市价买单。</p>
               <div class="check-options">
                 <label><input id="cycle-per-market" type="checkbox" aria-describedby="cycle-per-market-note" /><span>按市场分别开仓和计算预算</span></label>
               </div>
-              <p id="cycle-per-market-note" class="field-note">开启后，同一事件的各市场各用一轮预算，可能增加总资金占用。已有轮次沿用原范围。</p>
+              <p id="cycle-per-market-note" class="field-note">同一事件可占用多份预算。已有轮次不变。</p>
               <div class="stop-loss-settings">
                 <label class="stop-loss-toggle">
                   <input id="stop-loss-enabled" type="checkbox" />
@@ -325,7 +325,7 @@
                   </span>
                 </label>
               </div>
-              <p class="field-note">最高买价首次低于止损线后，至少间隔 30 秒再收到低于止损线的新报价，才会尝试卖出。期间若回到止损线或以上，重新计时。设置仅对新周期生效。</p>
+              <p class="field-note">仅限新周期。最高买价跌破止损线，30 秒后新报价仍低于止损线才尝试卖出。回到线位或以上重新计时。</p>
               <button id="reset-test" class="button danger" type="button">重置TEST</button>
             </div>
           </div>
@@ -339,8 +339,11 @@
       <div class="workspace">
       <div class="workspace-side">
       <section class="equity-panel" aria-label="资金概览">
-        <div class="equity-label"><span id="net-pnl-label">累计盈亏估算</span><span id="valuation-summary" hidden></span></div>
-        <div class="equity-head"><strong id="net-pnl">—</strong><span id="net-return"></span></div>
+        <div class="equity-overview">
+          <div class="equity-label"><span id="net-pnl-label">累计盈亏估算</span><span id="valuation-summary" hidden></span></div>
+          <div class="equity-head"><strong id="net-pnl">—</strong><span id="net-return"></span></div>
+          <div class="equity-money"><div><div class="money-label"><span>总资产估算</span><details class="valuation-flag"><summary title="估值提示，点击查看"><span aria-hidden="true">!</span><span class="sr-only">估值提示</span></summary><p id="valuation-note" class="field-note" hidden></p></details></div><strong id="total-funds">—</strong></div><div><div class="money-label"><span>可用现金</span></div><strong id="available-cash">—</strong></div></div>
+        </div>
         <div class="curve-heading"><span>收益走势 <span id="curve-period">近 7 天</span></span><div class="curve-navigation"><button id="curve-older" type="button" aria-label="查看前一周"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 6-6 6 6 6"/></svg></button><button id="curve-newer" type="button" aria-label="查看后一周"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 6 6 6-6 6"/></svg></button><button id="curve-latest" type="button" hidden>回到最新</button></div></div>
         <button id="equity-chart" type="button" aria-label="近一周盈亏估算曲线，可左右拖动查看历史" aria-describedby="curve-help"><svg id="equity-svg" role="img" aria-label="盈亏估算曲线"></svg></button>
         <span id="curve-help" class="sr-only">左右拖动查看历史。左右方向键移动一天，PageUp 和 PageDown 移动一周，Home 到最早，End 回到最新；Shift 加左右方向键查看日期和盈亏。</span>
@@ -356,7 +359,6 @@
           <summary>查看估值缺口</summary>
           <div id="curve-gap-list" tabindex="0" aria-label="估值缺口记录"></div>
         </details>
-        <div class="equity-money"><div><div class="money-label"><span>总资产估算</span><details class="valuation-flag"><summary title="估值提示，点击查看"><span aria-hidden="true">!</span><span class="sr-only">估值提示</span></summary><p id="valuation-note" class="field-note" hidden></p></details></div><strong id="total-funds">—</strong></div><div><div class="money-label"><span>可用现金</span></div><strong id="available-cash">—</strong></div></div>
         <details id="portfolio-details"><summary>资金明细</summary>
           <section id="portfolio" class="portfolio" aria-label="资金明细">
             <article><span>已实现</span><strong id="realized-pnl">—</strong></article>
@@ -366,15 +368,15 @@
             <article id="unpriced-position-cost-item" hidden><span>无报价持仓暂计成本</span><strong id="unpriced-position-cost">—</strong></article>
             <article><span>持仓数</span><strong id="portfolio-position-count">—</strong></article>
           </section>
-          <p id="cash-note" class="field-note"></p><p id="valuation-detail" class="field-note" hidden></p><p class="field-note">按买盘深度扣除手续费后估值，实际卖出还受最小下单量和精度限制。盘口已就绪时，买盘未覆盖的份额按 0 估值。盘口未就绪时按剩余成本暂计，浮盈亏暂记 0。</p>
+          <p id="cash-note" class="field-note"></p><p id="valuation-detail" class="field-note" hidden></p><p class="field-note">按买盘深度扣除手续费后估值。盘口已就绪时，买盘未覆盖部分计 0。未就绪时按剩余成本暂计，浮盈亏记 0。卖出受最小下单量和精度限制。</p>
         </details>
       </section>
       </div>
       <div class="workspace-main">
       <nav class="view-tabs" role="tablist" aria-label="交易信息">
-        <button id="tab-positions" role="tab" aria-controls="positions-panel" aria-selected="true">持仓 <span id="tab-position-count"></span><span id="positions-dot" class="status-dot" aria-live="off"></span></button>
-        <button id="tab-records" role="tab" aria-controls="trade-records-panel" aria-selected="false">记录<span id="records-dot" class="status-dot" aria-live="off"></span></button>
-        <button id="tab-market" role="tab" aria-controls="market-panel" aria-selected="false">市场<span id="market-dot" class="status-dot" aria-live="off"></span></button>
+        <button id="tab-positions" role="tab" aria-controls="positions-panel" aria-selected="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8h18v12H3zM8 8V5h8v3M3 12l9 3 9-3m-9 1v4"/></svg>持仓 <span id="tab-position-count"></span><span id="positions-dot" class="status-dot" aria-live="off"></span></button>
+        <button id="tab-records" role="tab" aria-controls="trade-records-panel" aria-selected="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h12v18l-3-2-3 2-3-2-3 2zM9 8h6m-6 4h6"/></svg>记录<span id="records-dot" class="status-dot" aria-live="off"></span></button>
+        <button id="tab-market" role="tab" aria-controls="market-panel" aria-selected="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19V9m5 6V4m6 16V8m5 9V6"/></svg>市场<span id="market-dot" class="status-dot" aria-live="off"></span></button>
       </nav>
       <details class="module-status"><summary id="module-status-label">数据状态</summary><div id="module-status-detail"></div></details>
       <section id="positions-panel" class="panel" role="tabpanel" aria-labelledby="tab-positions">
@@ -386,10 +388,13 @@
           </div>
           <span id="position-count" class="count">0个</span>
         </div>
+        <div class="positions-heading" aria-hidden="true">
+          <span>市场</span><span>方向</span><span>买入均价</span><span>最高买价</span>
+        </div>
         <div id="positions" class="position-list"></div>
         <div id="position-list-controls" class="load-more position-list-controls" hidden>
           <button id="toggle-positions" class="button secondary compact-button" type="button">展开其余持仓</button>
-          <span id="position-display-count" class="count">当前显示0 / 0</span>
+          <span id="position-display-count" class="count">已显示 0 / 0</span>
         </div>
       </section>
 
@@ -397,7 +402,7 @@
         <div class="records-heading"><span>交易记录</span><span id="trade-records-count" class="count"></span></div>
         <div id="trade-records-content" hidden>
           <div id="trade-records" class="trade-record-list"></div>
-          <button id="more-records" class="button secondary" type="button">再显示20条</button>
+          <button id="more-records" class="button secondary" type="button">再显示 20 条</button>
           <details class="redemption-details"><summary>结算与赎回</summary><p id="redemption-status" class="field-note"></p></details>
         </div>
       </section>
@@ -436,8 +441,8 @@
         <div id="candidates" class="market-list"></div>
 
         <div class="load-more">
-          <button id="load-more" class="button secondary" type="button">再显示20个</button>
-          <span id="display-count" class="count">当前显示0 / 0</span>
+          <button id="load-more" class="button secondary" type="button">再显示 20 个</button>
+          <span id="display-count" class="count">已显示 0 / 0</span>
         </div>
       </section>
       </div>
@@ -445,6 +450,6 @@
 
       <p id="message" role="status" aria-live="polite"></p>
     </main>
-    <script type="module" src="/app.js?v=20261231"></script>
+    <script type="module" src="/app.js?v=2027010201"></script>
   </body>
 </html>

@@ -23,7 +23,7 @@ const defaults = {
 };
 
 const coverageLabels = {
-  unknown: "覆盖情况未确认", partial: "数据覆盖不完整", scoped: "仅覆盖数据集声明的范围",
+  unknown: "覆盖情况未确认", partial: "数据覆盖不完整", scoped: "仅覆盖声明范围",
 };
 const number = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 6 });
 const money = new Intl.NumberFormat("zh-CN", {
@@ -103,7 +103,7 @@ async function api(path, { method = "GET", body, type, timeout = 15000, signal }
     error.status = response.status;
     throw error;
   }
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("服务器返回了无法识别的回测响应");
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("无法识别服务器返回的回测结果");
   return value;
 }
 
@@ -137,8 +137,8 @@ function showDataset(resetDates) {
     }
   }
   $("backtest-source-scope").textContent = dataset
-    ? `${coverageText(dataset.coverage)} · ${dateText(dataset.startMs)} 至 ${dateText(dataset.endMs)}（北京时间） · 单次回测最长 366 天`
-    : "导入行情后可选择回测区间。";
+    ? `${coverageText(dataset.coverage)} · ${dateText(dataset.startMs)} 至 ${dateText(dataset.endMs)}（北京时间） · 最长 366 天`
+    : "导入后可选择时段。";
   syncControls();
 }
 
@@ -176,10 +176,10 @@ async function refreshDatasets(preferredId = source.value) {
   const next = datasets.find((item) => item.id === preferredId) ?? datasets[0];
   source.value = next?.id ?? "";
   $("backtest-upload-limit").textContent = maxUploadBytes
-    ? `单个文件最多 ${number.format(maxUploadBytes / (1024 * 1024))} MiB。` : "";
+    ? `单文件上限 ${number.format(maxUploadBytes / (1024 * 1024))} MiB` : "";
   showDataset(true);
-  if (!datasets.length) setMessage(datasetMessage, "还没有历史行情文件。");
-  else setMessage(datasetMessage, `已导入 ${count(datasets.length)} 个数据集。`);
+  if (!datasets.length) setMessage(datasetMessage, "暂无历史行情");
+  else setMessage(datasetMessage, `已导入 ${count(datasets.length)} 个数据集`);
 }
 
 function applyPreferences(profile, initialCash) {
@@ -222,9 +222,9 @@ async function readTestDefaults() {
     const value = await api("/defaults");
     if (!value.preferences || numeric(value.initialCash) === null) throw new Error("服务器未返回完整的策略参数和初始本金。");
     applyPreferences(value.preferences, value.initialCash);
-    setMessage(status, "已载入 TEST 1 当前策略参数和初始本金。未复制账户余额、持仓或应收款。");
+    setMessage(status, "已载入 TEST 1 参数和本金，不含账户余额、持仓或应收款。");
   } catch (error) {
-    setMessage(status, `读取 TEST 1 参数与本金失败：${error.message} 可在本页手动设置。`, true);
+    setMessage(status, `读取 TEST 1 失败，可手动设置。${error.message}`, true);
   } finally {
     copyBusy = false;
     syncControls();
@@ -247,13 +247,13 @@ async function uploadDataset(file, signal) {
       const response = await api(`${path}?offset=${received}`, {
         method: "PUT", body: file.slice(received, end), type, timeout: 60000, signal,
       });
-      if (response.receivedBytes !== end) throw new Error("服务器收到的文件偏移与上传记录不一致，请重新导入。");
+      if (response.receivedBytes !== end) throw new Error("上传进度不一致，请重新导入。");
       received = end;
       uploadStatus(received, file.size);
     }
     signal.throwIfAborted();
     uploadController = null;
-    setMessage(datasetMessage, "正在检查文件头并保存行情包…");
+    setMessage(datasetMessage, "正在校验文件头并保存…");
     syncControls();
     return await api(`${path}/finish`, { method: "POST", timeout: 120000 });
   } catch (error) {
@@ -267,7 +267,7 @@ upload.addEventListener("submit", async (event) => {
   if (initializing || dataBusy || starting || running) return;
   const file = $("backtest-file").files[0];
   if (!file || !file.size || file.size > maxUploadBytes) {
-    setMessage(datasetMessage, "请选择非空且未超过大小限制的历史盘口文件。", true);
+    setMessage(datasetMessage, "文件为空或过大，请重新选择。", true);
     return;
   }
   dataBusy = true;
@@ -278,7 +278,7 @@ upload.addEventListener("submit", async (event) => {
     const value = await uploadDataset(file, controller.signal);
     upload.reset();
     await refreshDatasets(value.dataset?.id);
-    setMessage(datasetMessage, "行情包已保存。回测时会逐条检查读取的行情记录。");
+    setMessage(datasetMessage, "已保存，回测时逐条校验行情。");
   } catch (error) {
     if (controller.signal.aborted) setMessage(datasetMessage, "已取消导入。");
     else setMessage(datasetMessage, `导入失败：${error.message}`, true);
@@ -332,7 +332,7 @@ function handleJob(job) {
       remember(job.id);
       showResult(job.result, job.id, jobSourceId);
       const denied = job.result.coverage?.orderDeniedCount ?? 0;
-      setMessage(status, denied ? `回测完成，风控拒绝 ${count(denied)} 次下单。请先核对数据覆盖与拒单记录。` : "回测完成。", denied > 0);
+      setMessage(status, denied ? `回测完成，风控拒绝 ${count(denied)} 次下单。请核对数据覆盖与拒单记录。` : "回测完成。", denied > 0);
     } else {
       remember(null);
       setMessage(status, job.status === "cancelled" ? "回测已取消。" : job.error || "回测失败，服务器没有提供结果。", job.status !== "cancelled");
@@ -387,7 +387,7 @@ form.addEventListener("submit", async (event) => {
   let payload;
   try {
     if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs >= endMs ||
-        startMs < dataset.startMs || endMs > dataset.endMs) throw new Error("请选择数据集范围内、结束晚于开始的时间段。");
+        startMs < dataset.startMs || endMs > dataset.endMs) throw new Error("起止时间须在数据集内，且结束晚于开始。");
     if (!/^[0-9]{1,7}(\.[0-9]{1,6})?$/.test(initialCash) || Number(initialCash) <= 0 || Number(initialCash) > 1000000) {
       throw new Error("起始资金须大于零且不超过 100 万 U，最多填写六位小数。");
     }
@@ -463,12 +463,12 @@ function showResult(value, id, sourceId) {
   if (Number.isSafeInteger(cov.candidateBatchNs)) {
     const pacing = cov.candidateBatchNs ? `每 ${cov.candidateBatchNs / 1e9} 秒分批检查新候选` : "逐事件检查新候选";
     const policy = cov.evaluationPolicy === "end_of_millisecond" ? "同毫秒行情合并评估" : "按行情包事件顺序评估";
-    addElement(notes, "li", `${pacing}，${policy}。已有持仓继续随行情评估。`);
+    addElement(notes, "li", `${pacing}，${policy}。持仓随行情评估。`);
   }
-  if (cov.firstBookAtMs > value.startMs) addElement(notes, "li", `首个有效盘口晚于回测起点，出现于 ${dateText(cov.firstBookAtMs, preciseTime)}（北京时间）。`);
+  if (cov.firstBookAtMs > value.startMs) addElement(notes, "li", `首个有效盘口出现在 ${dateText(cov.firstBookAtMs, preciseTime)}（北京时间），晚于回测起点。`);
   if (cov.missingBookTokenCount) addElement(notes, "li", `${count(cov.missingBookTokenCount)} 个结果缺少盘口快照。`);
-  if (cov.waitingSnapshotTokenCount) addElement(notes, "li", `回测结束时，${count(cov.waitingSnapshotTokenCount)} 个结果仍在等待新的盘口快照。`);
-  if (cov.ignoredSnapshotCount) addElement(notes, "li", `已忽略 ${count(cov.ignoredSnapshotCount)} 条无法使用的盘口快照。`);
+  if (cov.waitingSnapshotTokenCount) addElement(notes, "li", `期末仍有 ${count(cov.waitingSnapshotTokenCount)} 个结果等待盘口快照。`);
+  if (cov.ignoredSnapshotCount) addElement(notes, "li", `已忽略 ${count(cov.ignoredSnapshotCount)} 条无效快照。`);
   if (cov.ignoredDeltaCount) addElement(notes, "li", `${count(cov.ignoredDeltaCount)} 条盘口更新无法用于重建。`);
   if (cov.unsupportedTickTokenCount) addElement(notes, "li", `${count(cov.unsupportedTickTokenCount)} 个结果曾使用回测不支持的价格步长。`);
   for (const note of cov.notes ?? []) addElement(notes, "li", note);
@@ -488,7 +488,7 @@ function showResult(value, id, sourceId) {
   }
   const fillNote = fills.length
     ? `显示 ${Math.min(fills.length, FILL_PREVIEW)} 笔，结果文件包含 ${count(fills.length)} 笔。`
-    : "此区间没有模拟成交。";
+    : "此时段无模拟成交。";
   $("backtest-fill-note").textContent = summary.fillsTruncated
     ? `${fillNote} 总成交 ${count(summary.fillCount)} 笔，文件明细已截断。` : fillNote;
   drawChart(value, comparison);
@@ -521,14 +521,14 @@ function drawChart(value, prior) {
   const legend = $("backtest-chart-legend");
   legend.replaceChildren();
   addElement(legend, "span", "本次回测", "chart-key-current");
-  if (prior) addElement(legend, "span", "上次回测（同数据、时段及起始资金）", "chart-key-prior");
+  if (prior) addElement(legend, "span", "上次（同数据、时段和本金）", "chart-key-prior");
   const points = value.equity ?? [];
   const past = prior?.equity ?? [];
   const pnl = [...points, ...past].map((point) => numeric(point.pnl)).filter((value) => value !== null);
   const domain = pnl.reduce(([min, max], value) => [Math.min(value, min), Math.max(value, max)], [0, 0]);
   if (domain[0] === domain[1]) domain[1] = domain[0] + 1;
   const note = $("backtest-chart-note");
-  note.textContent = pnl.length ? "曲线断开处表示覆盖缺口，或因缺少报价而无法估值。" : "此区间没有足够的报价绘制盈亏曲线。";
+  note.textContent = pnl.length ? "曲线断点表示数据缺口或缺价。" : "报价不足，无法绘制曲线。";
   $("backtest-sample-control").hidden = !points.length;
   const sample = $("backtest-sample");
   sample.max = Math.max(0, points.length - 1);

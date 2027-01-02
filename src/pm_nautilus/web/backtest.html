@@ -5,36 +5,40 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light" />
     <title>历史回测 · PM-NAUTILUS</title>
-    <link rel="stylesheet" href="/styles.css?v=20261226" />
+    <link rel="stylesheet" href="/styles.css?v=2027010201" />
   </head>
   <body>
     <main class="app-shell backtest-shell">
       <header class="topbar backtest-topbar">
-        <a class="brand" href="/">PM / NAUTILUS</a>
-        <a class="button backtest-link" href="/">返回交易台</a>
+        <a class="brand" href="/"><svg viewBox="0 0 36 36" fill="none" aria-hidden="true"><circle cx="18" cy="18" r="17" fill="currentColor"/><path d="M18 33.5A15.5 15.5 0 1 1 33.5 18a10.8 10.8 0 0 1-21.6 0 7.3 7.3 0 0 1 14.6 0 4.5 4.5 0 0 1-9 0 2.3 2.3 0 0 1 4.6 0" stroke="white" stroke-width="1.75" stroke-linecap="round"/><path d="M3 16l9 2M6 8l8.5 4.5M14 3l3.5 8M23 3l-1.3 8.5M31 9l-6 4.5M33 17l-6.5.5M5 25l8-2M11 32l6-5" stroke="white" stroke-width="1.4"/></svg>PM / NAUTILUS</a>
+        <a class="button backtest-link" href="/"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12H4m7-7-7 7 7 7"/></svg>返回交易台</a>
       </header>
 
       <section class="backtest-title">
         <h1>历史回测</h1>
-        <p>用历史盘口模拟策略。每次回测从空仓开始，使用独立的模拟资金和账本，不影响 TEST 或 LIVE 账户。</p>
+        <p>每次从空仓开始，资金和账本独立于 TEST 与 LIVE。</p>
       </section>
 
       <section class="backtest-card" aria-labelledby="backtest-source-title">
         <div class="section-heading">
           <h2 id="backtest-source-title">行情数据</h2>
-          <a class="backtest-help-link" href="https://github.com/yvettemiranda/PM-NAUTILUS/blob/main/docs/BACKTEST.md">准备历史行情</a>
+          <div class="backtest-source-links">
+            <a class="backtest-help-link" href="/backtest-sample.ndjson" download>下载合成样例</a>
+            <a class="backtest-help-link" href="https://github.com/yvettemiranda/PM-NAUTILUS/blob/main/docs/BACKTEST.md">数据格式</a>
+          </div>
         </div>
         <form id="backtest-upload" class="backtest-upload">
           <label class="backtest-field">
-            <span>导入历史盘口文件</span>
-            <input id="backtest-file" type="file" accept=".ndjson,.jsonl,.gz,application/x-ndjson,application/gzip" required />
+            <span>历史盘口文件（NDJSON 或 gzip 压缩包）</span>
+            <input id="backtest-file" type="file" aria-describedby="backtest-upload-limit" accept=".ndjson,.jsonl,.gz,application/x-ndjson,application/gzip" required />
           </label>
           <button id="backtest-import" class="button" type="submit" disabled>导入</button>
           <button id="backtest-abort-upload" class="button" type="button" hidden>取消导入</button>
         </form>
-        <p class="field-note">请导入按文档准备的 NDJSON 文件或其 gzip 压缩包。也可<a class="backtest-help-link" href="/backtest-sample.ndjson" download>下载合成样例行情包</a>试跑和比较参数。样例使用虚构行情。</p>
-        <p id="backtest-upload-limit" class="field-note"></p>
-        <p id="backtest-data-message" class="field-note" role="status" aria-live="polite">正在读取数据集…</p>
+        <div class="backtest-upload-info">
+          <p id="backtest-upload-limit" class="field-note"></p>
+          <p id="backtest-data-message" class="field-note" role="status" aria-live="polite">正在读取数据集…</p>
+        </div>
       </section>
 
       <form id="backtest-form" class="backtest-card">
@@ -42,7 +46,7 @@
           <legend class="sr-only">回测设置</legend>
           <div class="section-heading">
             <h2>回测设置</h2>
-            <button id="backtest-copy-defaults" class="button" type="button" title="用 TEST 1 当前策略参数和初始本金覆盖本页参数与起始资金">载入 TEST 1 参数与本金</button>
+            <button id="backtest-copy-defaults" class="button" type="button" title="覆盖本页策略参数与起始资金">载入 TEST 1 参数与本金</button>
           </div>
           <div class="backtest-fields">
             <div class="backtest-field">
@@ -57,23 +61,40 @@
             <label class="backtest-field"><span>结束时间（北京时间）</span><input id="backtest-end" type="datetime-local" step="0.001" required /></label>
           </div>
           <p id="backtest-source-scope" class="field-note"></p>
-          <p class="field-note">结算确认后，应收款计入净值。回放到对应的到账记录时，资金才可用于买入。</p>
+          <details class="backtest-guide">
+            <summary>如何与 TEST 1 对照</summary>
+            <p class="field-note">核对起点的可用现金和策略参数。已有持仓或应收款时，需用账本副本在本地回测。</p>
+            <p class="field-note">结算确认后，应收款计入净值，到账后才可用于买入。</p>
+          </details>
           <details class="backtest-preferences">
             <summary>策略参数</summary>
-            <div class="backtest-fields">
-              <label class="backtest-field"><span>每轮预算（U）</span><input name="orderAmount" type="number" min="0.000001" max="1000000" step="any" inputmode="decimal" required /></label>
-              <label class="backtest-field"><span>候选顺序</span><select name="candidateSortDirection"><option value="ASC">优先生命周期进度小</option><option value="DESC">优先生命周期进度大</option></select></label>
-              <label class="backtest-field"><span>最低买价（¢）</span><input name="minBuyPriceCents" type="number" min="0.1" max="99" step="0.1" inputmode="decimal" required /></label>
-              <label class="backtest-field"><span>最高买价（¢）</span><input name="maxBuyPriceCents" type="number" min="0.1" max="99" step="0.1" inputmode="decimal" required /></label>
-              <label class="backtest-field"><span>目标卖价加价（¢）</span><input name="targetSellPriceIncreaseCents" type="number" min="0" max="99" step="any" inputmode="decimal" required /></label>
-              <label class="backtest-field"><span>目标卖价倍数（×）</span><input name="targetSellPriceMultiplier" type="number" min="0" step="any" inputmode="decimal" required /></label>
-              <label class="backtest-field"><span>最短市场时长（天）</span><input name="minMarketDurationDays" type="number" min="1" max="365" step="1" inputmode="numeric" required /></label>
-              <label class="backtest-field"><span>最长市场时长（天）</span><input name="maxMarketDurationDays" type="number" min="1" max="365" step="1" inputmode="numeric" required /></label>
-              <label class="backtest-field"><span>最低买卖盘比例（%）</span><input name="minBidAskRatioPercent" type="number" min="1" max="100" step="1" inputmode="numeric" required /></label>
-              <label class="backtest-field"><span>允许买入的最大生命周期进度（%）</span><input name="maxMarketProgressPercent" type="number" min="1" max="100" step="1" inputmode="numeric" required /></label>
-              <label class="backtest-field"><span>主动止损的买入均价倍数（×）</span><input name="stopLossMultiplier" type="number" min="0.000001" max="0.999999" step="any" inputmode="decimal" required /></label>
-              <label class="backtest-field"><span>官方栏目 ID（用空格或逗号分隔）</span><input name="selectedCategoryIds" type="text" placeholder="选中全部栏目时忽略" /></label>
-            </div>
+            <fieldset class="backtest-param-group">
+              <legend>开仓筛选</legend>
+              <div class="backtest-fields">
+                <label class="backtest-field"><span>最短市场时长（天）</span><input name="minMarketDurationDays" type="number" min="1" max="365" step="1" inputmode="numeric" required /></label>
+                <label class="backtest-field"><span>最长市场时长（天）</span><input name="maxMarketDurationDays" type="number" min="1" max="365" step="1" inputmode="numeric" required /></label>
+                <label class="backtest-field"><span>买入时市场进度上限（%）</span><input name="maxMarketProgressPercent" type="number" min="1" max="100" step="1" inputmode="numeric" required /></label>
+                <label class="backtest-field"><span>候选顺序</span><select name="candidateSortDirection"><option value="ASC">进度从低到高</option><option value="DESC">进度从高到低</option></select></label>
+              </div>
+            </fieldset>
+            <fieldset class="backtest-param-group">
+              <legend>买入条件</legend>
+              <div class="backtest-fields">
+                <label class="backtest-field"><span>最低买价（¢）</span><input name="minBuyPriceCents" type="number" min="0.1" max="99" step="0.1" inputmode="decimal" required /></label>
+                <label class="backtest-field"><span>最高买价（¢）</span><input name="maxBuyPriceCents" type="number" min="0.1" max="99" step="0.1" inputmode="decimal" required /></label>
+                <label class="backtest-field"><span>最低买卖盘比例（%）</span><input name="minBidAskRatioPercent" type="number" min="1" max="100" step="1" inputmode="numeric" required /></label>
+                <label class="backtest-field"><span>每轮预算（U）</span><input name="orderAmount" type="number" min="0.000001" max="1000000" step="any" inputmode="decimal" required /></label>
+              </div>
+            </fieldset>
+            <fieldset class="backtest-param-group">
+              <legend>卖出条件</legend>
+              <div class="backtest-fields">
+                <label class="backtest-field"><span>目标卖价加价（¢）</span><input name="targetSellPriceIncreaseCents" type="number" min="0" max="99" step="any" inputmode="decimal" required /></label>
+                <label class="backtest-field"><span>目标卖价倍数（×）</span><input name="targetSellPriceMultiplier" type="number" min="0" step="any" inputmode="decimal" required /></label>
+                <label class="backtest-field"><span>止损倍数（相对买入均价）</span><input name="stopLossMultiplier" type="number" min="0.000001" max="0.999999" step="any" inputmode="decimal" required /></label>
+                <label class="backtest-stop-toggle"><input name="stopLossEnabled" type="checkbox" />启用主动止损</label>
+              </div>
+            </fieldset>
             <fieldset class="backtest-options">
               <legend>市场范围</legend>
               <label><input name="marketTypes" type="checkbox" value="BINARY" />二元市场</label>
@@ -83,13 +104,12 @@
               <label><input name="includeIndependentMultiMarkets" type="checkbox" />纳入独立多市场事件</label>
               <label><input name="includeAugmentedNegRisk" type="checkbox" />纳入扩展负风险事件</label>
             </fieldset>
+            <label class="backtest-field"><span>官方栏目 ID（空格或逗号分隔）</span><input name="selectedCategoryIds" type="text" placeholder="选中全部栏目时忽略" /></label>
             <fieldset class="backtest-options">
-              <legend>成交条件</legend>
+              <legend>开仓方式</legend>
               <label><input name="cyclePerMarket" type="checkbox" />按市场单独计算预算</label>
               <label><input name="buyBestLevelOnly" type="checkbox" />仅买最低卖价一档</label>
-              <label><input name="stopLossEnabled" type="checkbox" />启用主动止损</label>
             </fieldset>
-            <p class="field-note">对照 TEST 1 时，请核对回测起点的可用现金和当时的策略参数。若起点已有持仓或待结算款项，请按文档在本地用账本副本回测。</p>
           </details>
         </fieldset>
         <div class="backtest-actions">
@@ -107,13 +127,15 @@
         <p id="backtest-result-context" class="field-note"></p>
         <dl id="backtest-metrics" class="backtest-metrics"></dl>
         <figure class="backtest-figure">
-          <figcaption>盈亏曲线（U）</figcaption>
-          <svg id="backtest-chart" class="backtest-chart" viewBox="0 0 800 265" role="img" aria-label="历史回测盈亏曲线"></svg>
-          <div id="backtest-chart-legend" class="backtest-chart-legend"></div>
+          <figcaption class="backtest-chart-header">
+            <span>盈亏曲线（U）</span>
+            <span id="backtest-chart-legend" class="backtest-chart-legend"></span>
+          </figcaption>
+          <svg id="backtest-chart" class="backtest-chart" viewBox="0 0 800 265" role="img" aria-label="历史回测盈亏曲线" aria-describedby="backtest-chart-note"></svg>
           <p id="backtest-chart-note" class="field-note"></p>
           <label id="backtest-sample-control" class="backtest-sample-control" hidden>
             <span>查看时间点</span>
-            <input id="backtest-sample" type="range" min="0" max="0" step="1" />
+            <input id="backtest-sample" type="range" aria-describedby="backtest-sample-value" min="0" max="0" step="1" />
           </label>
           <p id="backtest-sample-value" class="field-note" aria-live="polite"></p>
         </figure>
@@ -134,6 +156,6 @@
         </details>
       </section>
     </main>
-    <script type="module" src="/backtest.js?v=2027010101"></script>
+    <script type="module" src="/backtest.js?v=2027010201"></script>
   </body>
 </html>

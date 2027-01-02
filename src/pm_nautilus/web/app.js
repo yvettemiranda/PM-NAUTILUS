@@ -146,7 +146,7 @@ function accountLabel(target = viewContext()) {
 function acceptViewResponse(data, target) {
   if (!sameView(target)) return false;
   if (responseForView(data, target)) return true;
-  const message = "账户或版本响应与当前视图不兼容，请刷新页面后再操作。";
+  const message = "账户或版本不兼容，请刷新页面。";
   clearCurrentView({ responseError: message });
   showMessage(message, true);
   return false;
@@ -352,7 +352,7 @@ function testBackgroundRestorable() {
 }
 
 function testSuspendedNotice() {
-  return "TEST后台已停用；不再接收行情或执行模拟交易、退出、结算，收益曲线不再更新。保留数据仅供查看。";
+  return "TEST后台已停用，历史只读。不再接收行情、模拟交易、退出、结算或更新曲线。";
 }
 
 function renderPortfolio(portfolio, positions = []) {
@@ -392,12 +392,12 @@ function renderPortfolio(portfolio, positions = []) {
   $("#known-position-value-item").hidden = !portfolio || !unvalued;
   const valuationNote = $("#valuation-note");
   const notes = [];
-  const quoteNext = testExecutionSuspended() ? "TEST后台已停用，当前不接收行情。" : "恢复报价后重新计算。";
+  const quoteNext = testExecutionSuspended() ? "TEST后台已停用，行情暂停。" : "恢复报价后重新计算。";
   if (unvalued) notes.push(portfolio && "unpricedPositionCost" in portfolio
-    ? `${formatCount(unvalued)} 笔暂无报价，资产暂按剩余成本 ${formatMoney(portfolio.unpricedPositionCost)} 计入，浮盈亏暂记 0；${quoteNext}`
-    : `${formatCount(unvalued)} 笔持仓暂无报价，浮盈亏暂记 0，${quoteNext}`);
-  if (failed) notes.push(`另有 ${formatCount(failed)} 笔赎回处置待核查，浮盈亏暂记 0；${formatMoney(portfolio.failedRedemptionCostFallback)} 成本暂计${portfolio.failedRedemptionCashIncludedCount ? `，${formatCount(portfolio.failedRedemptionCashIncludedCount)} 笔已计现金的部分不重复计入` : ""}。`);
-  if (notes.length) notes.push("曲线显示历史记录，只使用有完整估值的样本。");
+    ? `${formatCount(unvalued)} 笔暂无报价，按剩余成本 ${formatMoney(portfolio.unpricedPositionCost)} 计入，浮盈亏暂记 0。${quoteNext}`
+    : `${formatCount(unvalued)} 笔暂无报价，浮盈亏暂记 0。${quoteNext}`);
+  if (failed) notes.push(`${formatCount(failed)} 笔赎回处置待核查，浮盈亏暂记 0。${formatMoney(portfolio.failedRedemptionCostFallback)} 成本暂计${portfolio.failedRedemptionCashIncludedCount ? `，${formatCount(portfolio.failedRedemptionCashIncludedCount)} 笔已计现金的部分不重复计入` : ""}。`);
+  if (notes.length) notes.push("曲线显示历史记录，仅连接完整估值点。");
   valuationNote.hidden = !portfolio || !notes.length;
   valuationNote.textContent = [
     unvalued ? `${formatCount(unvalued)} 笔暂无报价 · 成本暂计${portfolio && "unpricedPositionCost" in portfolio ? ` ${formatMoney(portfolio.unpricedPositionCost)}` : ""} · 浮盈亏暂记 0` : "",
@@ -439,8 +439,8 @@ function redemptionApprovalMessage(wallet) {
   let message = typeof approval.errorMessage === "string" ? approval.errorMessage : "";
   if (!message && approval.status === "PENDING") {
     message = approval.networkError
-      ? "赎回授权交易的网络结果暂未确认，请稍后点击“继续核对赎回授权”。"
-      : "赎回授权交易尚待链上确认，请稍后点击“继续核对赎回授权”。";
+      ? "网络结果暂未确认，请稍后继续核对赎回授权。"
+      : "尚待链上确认，请稍后继续核对赎回授权。";
   } else if (!message && approval.status === "FAILED") {
     message = "赎回授权未完成，请核对后重试。";
   }
@@ -464,17 +464,17 @@ function renderLiveWallet() {
   state.dataset.tone = ui.walletActionError || ui.walletError || ["BLOCKED", "ERROR"].includes(status) ? "negative" : ["READY", "PAUSED", "RUNNING"].includes(status) ? "positive" : "neutral";
 
   const messages = {
-    UNCONFIGURED: "输入钱包信息，完成后会先检查账户。",
-    LOCKED: "钱包已保存。解锁后继续检查账户。",
-    BLOCKED: "账户检查未通过，请查看下面的提示。",
-    READY: "检查通过。确认交易规则后可以启用实盘。",
-    PAUSED: "实盘已启用，暂停新买入。已有持仓仍可能卖出、止损或赎回。",
+    UNCONFIGURED: "连接钱包后将检查账户。",
+    LOCKED: "解锁后继续检查账户。",
+    BLOCKED: "请按下方提示检查账户。",
+    READY: "确认交易规则后可启用实盘。",
+    PAUSED: "已暂停新买入。已有持仓仍可能卖出、止损或赎回。",
     RUNNING: "实盘正在运行。",
     ERROR: "实盘状态异常，请查看检查结果。",
   };
   const approvalMessage = redemptionApprovalMessage(wallet);
   const walletMessage = [ui.walletError || wallet?.error, ui.walletActionError ? `上次操作：${ui.walletActionError}` : ""].filter(Boolean).join(" ");
-  $("#wallet-message").textContent = [walletMessage, approvalMessage].filter(Boolean).join(" ") || (ui.walletLoading && !wallet ? "正在读取钱包状态…" : messages[status] || "正在确认钱包状态…");
+  $("#wallet-message").textContent = [walletMessage, approvalMessage].filter(Boolean).join(" ") || (ui.walletLoading && !wallet ? "正在读取钱包…" : messages[status] || "正在确认钱包状态…");
   $("#wallet-transport-warning").hidden = secure;
 
   const account = $("#wallet-account");
@@ -551,7 +551,7 @@ function redemptionStatus(claim) {
 function renderCashNote() {
   const account = liveAccountVisible() ? ui.dashboard?.portfolio : null;
   $("#cash-note").textContent = account
-    ? `可用 ${formatMoney(account.availableCash)} · 待成交订单占用 ${formatMoney(account.reservedCash)} · 待赎回 ${formatMoney(account.pendingRedemption)}${Number(account.failedRedemption) > 0 ? ` · 失败赎回待核对 ${formatMoney(account.failedRedemption)}` : ""}`
+    ? `可用 ${formatMoney(account.availableCash)} · 待成交订单占用 ${formatMoney(account.reservedCash)} · 待赎回 ${formatMoney(account.pendingRedemption)}${Number(account.failedRedemption) > 0 ? ` · 赎回失败待核对 ${formatMoney(account.failedRedemption)}` : ""}`
     : "账户未核对";
   $("#redemption-status").textContent = account
     ? (ui.dashboard?.redemptions || []).map(c => `${c.condition_id.slice(0, 10)}… ${redemptionStatus(c)}${c.error ? `：${c.error}` : ""}`).join(" · ")
@@ -788,7 +788,7 @@ $("#wallet-restore-form").addEventListener("submit", async (event) => {
     ui.walletError = null;
     ui.walletActionError = null;
     recordMutation();
-    showMessage("已恢复加密备份。请解锁、检查账户，再决定是否启用实盘");
+    showMessage("备份已恢复。请解锁并检查账户，再决定是否启用实盘");
     await loadDashboard();
   } catch (error) {
     failed = true;
@@ -820,7 +820,7 @@ function renderRunControls() {
   const liveView = ui.displayMode === "LIVE";
   const suspended = testExecutionSuspended();
   const readOnly = testAccountReadOnly();
-  const readOnlyNotice = readOnly ? `单账户模式仅开放 TEST ${ui.dashboard.activeTestAccountId}；此账户只读` : "";
+  const readOnlyNotice = readOnly ? `此账户只读，仅开放 TEST ${ui.dashboard.activeTestAccountId}` : "";
   const restorable = testBackgroundRestorable();
   const runToggle = $("#run-toggle");
   if (!runToggle.classList.contains("is-pending")) {
@@ -844,10 +844,10 @@ function renderRunControls() {
   capital.title = readOnly ? readOnlyNotice : suspended ? "TEST后台已停用，资金与设置仅供查看" : capitalEditable
     ? ""
     : liveView
-      ? "实际余额由服务器账户查询更新，不能在页面修改"
+      ? "实盘余额自动同步，仅供查看"
     : running
       ? "修改总模拟资金前请先暂停TEST"
-      : "总模拟资金仅能在暂停且没有交易记录时修改；如已有记录请先重置TEST";
+      : "仅暂停且无交易记录时可改。有记录须先重置 TEST";
   const reset = $("#reset-test");
   reset.disabled = readOnly || suspended || !paused || ui.controlPending || liveView || Boolean(ui.viewResponseError);
   $("#capital-label").textContent = liveView ? "实际账户余额（只读）" : "总模拟资金";
@@ -869,7 +869,7 @@ function renderPositions(positions = []) {
     ui.positionSnapshot.generation === ui.dashboard.generation &&
     Number.isSafeInteger(ui.dashboard.positionCount) && ui.dashboard.positionCount > 0;
   $("#position-refresh-note").hidden = !retained;
-  $("#position-refresh-note").textContent = retained ? "明细更新中，暂显示上次持仓明细。" : "";
+  $("#position-refresh-note").textContent = retained ? "更新中，暂显示上次持仓明细。" : "";
   if (retained) positions = ui.positionSnapshot.positions;
   if (!ui.dashboard || partial && !retained) {
     const count = ui.dashboard?.positionCount;
@@ -879,14 +879,14 @@ function renderPositions(positions = []) {
       : "—";
     $("#position-count").textContent = "读取中";
     $("#position-list-controls").hidden = true;
-    setMarkupIfChanged($("#positions"), '<p class="empty-state">正在读取持仓状态…</p>');
+    setMarkupIfChanged($("#positions"), '<p class="empty-state">正在读取持仓…</p>');
     return;
   }
   if (!liveAccountVisible()) {
     $("#tab-position-count").textContent = "—";
     $("#position-count").textContent = "未核对";
     $("#position-list-controls").hidden = true;
-    const message = ui.wallet?.configured ? "钱包未解锁或实盘未就绪，持仓暂未核对" : "实盘钱包尚未连接，持仓暂未核对";
+    const message = ui.wallet?.configured ? "钱包锁定或实盘未就绪，持仓未核对" : "钱包未连接，持仓未核对";
     const markup = `<p class="empty-state">${message}</p>`;
     setMarkupIfChanged($("#positions"), markup);
     return;
@@ -909,7 +909,7 @@ function renderPositions(positions = []) {
   const toggle = $("#toggle-positions");
   controls.hidden = totalCount <= POSITION_PREVIEW_LIMIT;
   $("#position-display-count").textContent =
-    `当前显示 ${formatCount(visible.length)} / ${formatCount(totalCount)}`;
+    `已显示 ${formatCount(visible.length)} / ${formatCount(totalCount)}`;
   toggle.textContent = ui.positionsExpanded
     ? "收起"
     : `查看其余 ${formatCount(totalCount - POSITION_PREVIEW_LIMIT)} 笔`;
@@ -938,8 +938,8 @@ function renderPositions(positions = []) {
           const unavailableNote = testExecutionSuspended()
             ? `<p class="field-note">${testSuspendedNotice()}</p>`
             : position.currentSellPriceStatus === "UNAVAILABLE"
-            ? `<p class="field-note market-unavailable">${availability?.reason === "archived" ? "市场已归档" : "市场已停用"}，暂无报价，处置安排待核查。成本暂计、浮盈亏暂记 0。${availability?.since ? ` 确认于 ${escapeHtml(formatDate(availability.since))}。` : ""}</p>`
-            : unpriced ? '<p class="field-note">报价暂未就绪，资产暂按剩余成本计入，浮盈亏暂记 0；恢复报价后重新计算。</p>' : "";
+            ? `<p class="field-note market-unavailable">${availability?.reason === "archived" ? "市场已归档" : "市场已停用"}，处置安排待核查。按成本暂计，浮盈亏记 0。${availability?.since ? ` 确认于 ${escapeHtml(formatDate(availability.since))}。` : ""}</p>`
+            : unpriced ? '<p class="field-note">暂无报价，按剩余成本暂计，浮盈亏记 0。</p>' : "";
           const estimatedPnl = unpriced ? "0" : "estimatedUnrealizedPnl" in position ? position.estimatedUnrealizedPnl : position.unrealizedPnl;
           const positionPnl = `${formatMoney(estimatedPnl, true)}${unpriced ? "（暂计）" : ""}`;
           const positionPnlTone = unpriced ? "neutral" : Number(estimatedPnl) > 0 ? "positive" : Number(estimatedPnl) < 0 ? "negative" : "neutral";
@@ -957,7 +957,7 @@ function renderPositions(positions = []) {
           const activeExit = ["STOP_ARMED", "STOP_EXITING", "LEGACY_CONFLICT"].includes(position.cycleStatus)
             ? `<span class="position-action-state">${escapeHtml(cycleStatus)}</span>` : "";
           return `${groupTitle}<details class="position-row${unpriced ? " is-unpriced" : ""}" data-token="${escapeHtml(position.tokenId)}" ${openIds.has(position.tokenId) ? "open" : ""}>
-            <summary class="position-summary"><div class="market-copy"><span class="position-title">${escapeHtml(position.marketQuestion || position.eventTitle)}</span><span class="position-sub"><span class="direction-label">${escapeHtml(position.direction)}</span><span>均价 ${formatCents(position.averageBuyPrice)}</span>${activeExit}</span></div><div class="position-price"><span class="price-caption">${residual ? "剩余份额" : "最高买价"}</span><strong>${residual ? escapeHtml(position.quantity) : currentSellPrice}</strong></div></summary>
+            <summary class="position-summary"><div class="market-copy"><span class="position-title">${escapeHtml(position.marketQuestion || position.eventTitle)}</span><span class="position-sub"><span class="direction-label" data-side="${escapeHtml(position.direction)}">${escapeHtml(position.direction)}</span><span class="position-average" title="均价 ${formatCents(position.averageBuyPrice)}"><span>均价 </span>${formatCents(position.averageBuyPrice)}</span>${activeExit}</span></div><div class="position-price" data-residual="${Boolean(residual)}"><span class="price-caption">${residual ? "剩余份额" : "最高买价"}</span><strong>${residual ? escapeHtml(position.quantity) : currentSellPrice}</strong></div></summary>
             <div class="position-detail">
               ${unavailableNote}
               <div class="position-metrics cycle-summary"><span>持仓数量 <strong>${residual ? escapeHtml(position.quantity) : formatQuantity(position.quantity)}</strong></span><span>剩余成本 <strong>${residual ? `${escapeHtml(position.remainingCost)}U` : formatMoney(position.remainingCost)}</strong></span><span>浮盈亏 <strong data-tone="${positionPnlTone}">${positionPnl}</strong></span><span>目标卖价 <strong>${targetLabel}</strong></span></div>
@@ -969,7 +969,7 @@ function renderPositions(positions = []) {
           </details>`;
         })
         .join("")
-    : '<p class="empty-state">暂无已成交持仓</p>';
+    : '<p class="empty-state">暂无持仓</p>';
   // Keep focused/open details stable on unchanged 500ms refreshes.
   if ($("#positions").dataset.markup !== positionMarkup) {
     const active = document.activeElement;
@@ -1004,7 +1004,7 @@ function renderTradeRecords() {
   }
   if (!ui.dashboard && !ui.tradeRecordsLoaded) {
     ui.tradeRecordsRendered = null;
-    setMarkupIfChanged($("#trade-records"), '<p class="empty-state">正在读取交易记录状态…</p>');
+    setMarkupIfChanged($("#trade-records"), '<p class="empty-state">正在读取交易记录…</p>');
     return;
   }
 
@@ -1042,7 +1042,7 @@ function tradeRecordMarkup(record, open = false) {
     ? `<span class="event-title">${escapeHtml(record.eventTitle)}</span>`
     : "";
   const direction = record.direction
-    ? `<span class="trade-record-direction">${escapeHtml(record.direction)}</span>`
+    ? `<span class="trade-record-direction" data-side="${escapeHtml(record.direction)}">${escapeHtml(record.direction)}</span>`
     : "";
   const price = record.price === null
     ? ""
@@ -1148,13 +1148,13 @@ function renderCandidates() {
   }
   const visible = ui.events;
   $("#candidate-count").textContent = ui.staleCandidateCount > 0
-    ? `已选中 ${formatCount(ui.candidateCount)} · 待评估 ${formatCount(ui.staleCandidateCount)}`
-    : `已选中 ${formatCount(ui.candidateCount)} · 监控 ${formatCount(ui.displayCandidateCount)}`;
-  $("#display-count").textContent = `当前显示 ${formatCount(visible.length)} / ${formatCount(ui.displayCandidateCount)}`;
+    ? `已选 ${formatCount(ui.candidateCount)} · 待评估 ${formatCount(ui.staleCandidateCount)}`
+    : `已选 ${formatCount(ui.candidateCount)} · 监控 ${formatCount(ui.displayCandidateCount)}`;
+  $("#display-count").textContent = `已显示 ${formatCount(visible.length)} / ${formatCount(ui.displayCandidateCount)}`;
   const loadMore = $("#load-more");
   const allVisible = visible.length >= ui.displayCandidateCount;
   loadMore.disabled = allVisible;
-  loadMore.textContent = allVisible ? "已全部显示" : "再显示20个";
+  loadMore.textContent = allVisible ? "已全部显示" : "再显示 20 个";
   if (!panelVisible(ui.activeTab, "market")) return;
 
   const openIds = new Set([...$("#candidates").querySelectorAll("details[data-event][open]")].map(row => row.dataset.event));
@@ -1192,11 +1192,11 @@ function renderCandidates() {
             ? `<span class="selected-outcome">${escapeHtml(candidate.marketQuestion)}</span>` : "";
           const rowId = String(event.cycleId || event.eventId || event.eventTitle || "");
           return `<details class="market-row event-row${isReady ? "" : " is-stale"}" data-event="${escapeHtml(rowId)}" ${openIds.has(rowId) ? "open" : ""}>
-            <summary class="market-summary"><div class="market-copy"><span class="position-title">${eventTitle}</span>${selectedTitle}<span class="position-sub"><span class="direction-label">${escapeHtml(candidate.direction || "待定")}</span><span class="event-status event-status-${escapeHtml(String(event.status).toLowerCase())}">${escapeHtml(statusText)}</span></span></div>
+            <summary class="market-summary"><div class="market-copy"><span class="position-title">${eventTitle}</span>${selectedTitle}<span class="position-sub"><span class="direction-label" data-side="${escapeHtml(candidate.direction || "待定")}">${escapeHtml(candidate.direction || "待定")}</span><span class="event-status event-status-${escapeHtml(String(event.status).toLowerCase())}">${escapeHtml(statusText)}</span></span></div>
               <div class="market-summary-prices"><span>最低卖价<strong>${formatCents(candidate.executableBuyPrice)}</strong></span><span>最高买价<strong>${formatCents(candidate.bestBid)}</strong></span></div>
             </summary>
             <div class="market-detail">${eventLink}
-              <div class="market-meta">${category}<span>${escapeHtml(event.resultCount)} 元市场</span><span>已纳入 ${escapeHtml(event.tokenCount)} 个合约方向</span><span>${escapeHtml(event.marketCount)} 个市场</span></div>
+              <div class="market-meta">${category}<span>${escapeHtml(event.resultCount)} 元市场</span><span>${escapeHtml(event.tokenCount)} 个合约方向</span><span>${escapeHtml(event.marketCount)} 个市场</span></div>
               <div class="market-dates"><span>开始 ${formatDate(event.openedAt)}</span><span>结束 ${formatDate(event.endsAt)}</span></div>
               <div class="event-outcomes">${outcomeChips}${remainingOutcomeCount > 0 ? `<span class="outcome-chip">+${remainingOutcomeCount}</span>` : ""}</div>
               <div class="progress-heading"><span>市场进度</span><strong>${progressText}</strong></div>${progressMarkup(event.progressPercent, "市场进度")}
@@ -1204,7 +1204,7 @@ function renderCandidates() {
           </details>`;
         })
         .join("")
-    : '<p class="empty-state">当前没有符合配置的市场</p>';
+    : '<p class="empty-state">暂无符合条件的市场</p>';
   const active = document.activeElement;
   const focused = active?.closest("details[data-event]")?.dataset.event;
   const focusTarget = active?.closest("a") ? ".market-detail .market-link" : "summary";
@@ -1235,9 +1235,9 @@ function renderMarketDiagnostics(dashboard) {
   summary.classList.toggle("has-warning", alerts.length > 0);
   const source = {discovery:"市场扫描", settlement:"结算查询", categories:"分类查询"};
   $("#protocol-http").textContent = http ? [
-    `本次运行共 ${formatCount(http.requests)} 次 · HTTP 错误 ${formatCount(http.httpErrors)} 次 · 其中限流 ${formatCount(http.rateLimited)} 次`,
+    `请求 ${formatCount(http.requests)} 次 · HTTP 错误 ${formatCount(http.httpErrors)} 次 · 限流 ${formatCount(http.rateLimited)} 次`,
     `当前每秒上限 ${http.requestsPerSecond} 次 · 累计等待 ${(http.waitMs / 1000).toFixed(1)} 秒`,
-    http.cooldownSeconds > 0 && `限流后还需等待约 ${Math.ceil(http.cooldownSeconds)} 秒`,
+    http.cooldownSeconds > 0 && `限流，剩余约 ${Math.ceil(http.cooldownSeconds)} 秒`,
     http.lastErrorAt && `上次错误 ${formatDate(http.lastErrorAt)} · ${source[http.lastErrorSource] || "公开接口"} · HTTP ${http.lastHttpStatus}`,
   ].filter(Boolean).join("\n") : "暂无请求统计";
   const reasons = (items) => Object.entries(items ?? {})
@@ -1246,12 +1246,12 @@ function renderMarketDiagnostics(dashboard) {
     .map(([key, count]) => `${REJECTION_LABELS_ZH[key] || key} ${formatCount(count)}`)
     .join("、") || "暂无";
   $("#protocol-exclusions").textContent = reasons(counts) + "（按市场条目）";
-  $("#protocol-quotes").textContent = reasons(d.quoteCounts) + "（本次运行重新计算报价的次数，同一合约可多次计入）";
+  $("#protocol-quotes").textContent = reasons(d.quoteCounts) + "（本次运行按重算次数统计，含重复）";
   $("#protocol-filters").textContent = reasons(d.rejectionCounts) + "（按合约方向，暂停时仅检查在管仓位与订单）";
   const versions = ["v1", "v2"];
   $("#protocol-holdings").textContent = versions.map(v => {
     const g = d.byProtocol[v] || {};
-    return `${v.toUpperCase()}  初筛通过 ${formatCount(g.eligibleTokens)} 个方向 · 持仓 ${formatCount(g.positions)} 笔 · 成本 ${formatMoney(g.cost)} · 已估价部分浮盈亏 ${formatMoney(g.knownUnrealizedPnl, true)} · 待估价 ${formatCount(g.unpriced)} 笔`;
+    return `${v.toUpperCase()}  初筛通过 ${formatCount(g.eligibleTokens)} 个方向 · 持仓 ${formatCount(g.positions)} 笔 · 成本 ${formatMoney(g.cost)} · 已估值浮盈亏 ${formatMoney(g.knownUnrealizedPnl, true)} · 待估价 ${formatCount(g.unpriced)} 笔`;
   }).join("\n");
   const f = d.streams?.feed || {};
   const timing = d.streams?.timing;
@@ -1279,7 +1279,7 @@ function renderMarketDiagnostics(dashboard) {
     gaps?.heldSeconds > 0 && `每仓每小时中断 ${perHour(gaps.missingSeconds, gaps.heldSeconds)} 秒 · 累计中断 ${gaps.missingSeconds.toFixed(2)} 仓秒 · 恢复 P99 ${p99(gaps.p99RestoredUpperMs)}`,
     gaps && `持仓盘口中断后恢复 ${formatCount(gaps.restored)} 次 · 最长 ${formatCount(gaps.maxRestoredMs)} 毫秒 · 等待恢复 ${formatCount(gaps.waiting)} 个${gaps.waiting ? "（最长已等 " + formatCount(gaps.oldestWaitingMs) + " 毫秒）" : ""}`,
     `新市场通知 ${formatCount(f.newMarketHints)} · 结算通知 ${formatCount(f.resolvedHints)} · 收到通知后扫描 ${formatCount(f.hintScans)} 次`,
-    d.settlementError && "最近一次结算核验未完成，等待重查",
+    d.settlementError && "结算待复查",
   ].filter(Boolean).join("\n");
   const obs = d.depthObservation;
   $("#protocol-depth").textContent = obs ? [
@@ -1287,7 +1287,7 @@ function renderMarketDiagnostics(dashboard) {
       const row = obs.byProtocol[v] || {};
       return `${v.toUpperCase()}  成交买单 ${formatCount(row.buy)} · 成交卖单 ${formatCount(row.sell)} · 未成交 ${formatCount(row.noFill)} · 深度充足 ${formatCount(row.covered)} · 不足 ${formatCount(row.insufficient)} · 未知 ${formatCount(row.unknown)} · 待查 ${formatCount(row.pending)}`;
     }),
-    `本次运行按订单统计，成交 ${obs.delayMs} 毫秒后复查同价或更优公开深度。仅供观察，无法推断实盘成交。`,
+    `按单统计，模拟成交 ${obs.delayMs} 毫秒后复查同价或更优的公开深度，不代表实盘成交。`,
   ].join("\n") : "暂无样本";
 }
 
@@ -1366,9 +1366,9 @@ function renderCategories(preferences) {
     .join(""));
   $("#category-note").textContent = categories.length
     ? all
-      ? `已全选 ${categories.length} 个首页栏目 · 新栏目自动纳入`
-      : `已选 ${selectedIds.length}/${categories.length} 个首页栏目`
-    : "正在同步首页栏目…";
+      ? `全选 ${categories.length} 项 · 自动纳入新栏目`
+      : `已选 ${selectedIds.length} / ${categories.length} 项`
+    : "同步栏目中…";
 }
 
 function isTenthCent(value) {
@@ -1561,7 +1561,7 @@ function collectConfigPayload() {
   const allCategories = $("#all-categories").checked;
   const selectedCategoryIds = selectedCategoriesFromForm();
   if (!allCategories && selectedCategoryIds.length === 0) {
-    throw new Error("请选择至少一个市场类别，或选择全部符合条件");
+    throw new Error("请至少选择一个市场类别");
   }
 
   const minBuyPriceCents = numberFromInput("#min-buy-price");
@@ -1579,40 +1579,40 @@ function collectConfigPayload() {
   const minBidAskRatioPercent = Number($("#bid-ask-ratio").value);
   const maxMarketProgressPercent = Number($("#market-progress-filter").value);
   if (!isTenthCent(minBuyPriceCents) || minBuyPriceCents < 0.1 || minBuyPriceCents > 99) {
-    throw new Error("最低买入价必须是0.1至99之间、按0.1递增的美分价格");
+    throw new Error("最低买入价为 0.1–99¢，步长 0.1¢");
   }
   if (!isTenthCent(maxBuyPriceCents) || maxBuyPriceCents < 0.1 || maxBuyPriceCents > 99) {
-    throw new Error("最高买入价必须是0.1至99之间、按0.1递增的美分价格");
+    throw new Error("最高买入价为 0.1–99¢，步长 0.1¢");
   }
   if (minBuyPriceCents > maxBuyPriceCents) {
     throw new Error("最低买入价不能超过最高买入价");
   }
   if (!Number.isFinite(targetSellPriceIncreaseCents) || targetSellPriceIncreaseCents < 0 || targetSellPriceIncreaseCents > 99) {
-    throw new Error("目标卖价加价参数必须是0至99之间的美分价格");
+    throw new Error("加价范围为 0–99¢");
   }
   if (!Number.isFinite(targetSellPriceMultiplier) || targetSellPriceMultiplier < 0) {
-    throw new Error("目标卖价倍数参数必须是大于等于0的数字");
+    throw new Error("卖价倍数须大于或等于 0");
   }
   if (!Number.isFinite(stopLossMultiplier) || stopLossMultiplier <= 0 || stopLossMultiplier >= 1) {
-    throw new Error("止损倍数必须是大于0且小于1的数字");
+    throw new Error("止损倍数须大于 0 且小于 1");
   }
   if (!Number.isInteger(minMarketDurationDays) || minMarketDurationDays < 1 || minMarketDurationDays > 365) {
-    throw new Error("最短市场总时长必须是1至365天之间的整数");
+    throw new Error("最短时长须为 1–365 天的整数");
   }
   if (!Number.isInteger(maxMarketDurationDays) || maxMarketDurationDays < 1 || maxMarketDurationDays > 365) {
-    throw new Error("最长市场总时长必须是1至365天之间的整数");
+    throw new Error("最长时长须为 1–365 天的整数");
   }
   if (minMarketDurationDays > maxMarketDurationDays) {
-    throw new Error("最短市场总时长不能超过最长市场总时长");
+    throw new Error("最短时长不能超过最长时长");
   }
   if (ui.displayMode === "TEST" && (!Number.isFinite(initialCapital) || initialCapital <= 0)) throw new Error("总模拟资金必须大于0");
   if (!Number.isFinite(orderAmount) || orderAmount <= 0) throw new Error(`${budgetScope}每轮金额必须大于0`);
   if (ui.displayMode === "TEST" && orderAmount > initialCapital) throw new Error(`${budgetScope}每轮金额不能超过总模拟资金`);
   if (!Number.isInteger(minBidAskRatioPercent) || minBidAskRatioPercent < 1 || minBidAskRatioPercent > 100) {
-    throw new Error("最低买卖盘比例必须是1至100之间的整数");
+    throw new Error("最低买卖盘比例须为 1–100 的整数");
   }
   if (!Number.isInteger(maxMarketProgressPercent) || maxMarketProgressPercent < 1 || maxMarketProgressPercent > 100) {
-    throw new Error("生命周期进度必须是1至100之间的整数");
+    throw new Error("生命周期进度须为 1–100 的整数");
   }
 
   return {
@@ -1758,9 +1758,9 @@ $("#config-form").addEventListener("submit", async (event) => {
     }
     if (!newerDraft) setConfigOpen(false);
     showMessage(
-      newerDraft ? "配置已保存；后续编辑尚未保存。" : response.cancelledBuyCount > 0
+      newerDraft ? "配置已保存，后续编辑尚未保存。" : response.cancelledBuyCount > 0
         ? `配置已保存，已撤销 ${response.cancelledBuyCount} 张不再适用的旧买单`
-        : "配置已保存，市场正在按新条件重新扫描",
+        : "配置已保存，正在重新扫描",
     );
     await loadDashboard();
   } catch (error) {
@@ -1894,7 +1894,7 @@ $("#mode-toggle").addEventListener("click", () => {
   clearCurrentView();
   showMessage(
     ui.displayMode === "LIVE"
-      ? "已切换到LIVE视图；不会自动启动交易"
+      ? "已切换到 LIVE 视图，交易不会自动启动"
       : `已切换到${accountLabel()}`,
   );
   void loadDashboard();
@@ -1976,8 +1976,8 @@ function renderStatus() {
   $("#service-warning").hidden = !state.serviceWarning;
   const storage = ui.dashboard?.storage;
   const storageWarning = storage?.canOpen === false
-    ? "存储保护已生效：暂缓新增买入和全量扫描，优先处理已有交易与持仓。请查看服务器存储状态。"
-    : storage?.status === "WARNING" ? "服务器存储空间偏低，正在按保留规则回收可清理文件；交易账本和钱包会保留。" : "";
+    ? "存储保护中，暂缓新买入和全量扫描。已有交易与持仓优先，请检查服务器存储。"
+    : storage?.status === "WARNING" ? "服务器剩余空间偏低，正在清理。交易账本和钱包保留。" : "";
   $("#storage-warning").textContent = storageWarning;
   $("#storage-warning").hidden = !storageWarning;
   $(".equity-panel").classList.toggle("is-stale", Boolean(ui.dashboardAt && (ui.dashboardError || Date.now() - ui.dashboardAt > 10000)));
@@ -1987,9 +1987,9 @@ function renderStatus() {
   $("#runtime-status").textContent = runText;
   $("#status-toggle").setAttribute("aria-label", `查看运行状态：${runText}`);
   $("#run-state-label").textContent = state.run === "error" ? "需关注" : suspended ? "后台已停用" : readOnly ? "只读" : !ui.dashboardAt ? "未确认" : ui.strategyStatus === "RUNNING" ? "运行中" : "已暂停";
-  const liveFeedSummary = groups.length ? `${groups.filter(g=>g.state === "READY").length}/${groups.length} 组就绪 · ${groups.reduce((n,g)=>n+g.readyBookCount,0)}/${groups.reduce((n,g)=>n+g.tokenCount,0)} 盘口完整` : state.feed === "unavailable" ? "当前没有可接收报价的订阅；停用持仓仍保留并低频核查。" : "当前没有已确认就绪的行情订阅。";
-  const unavailableSummary = state.unavailableCount ? `另有 ${formatCount(state.unavailableCount)} 笔持仓的市场已停用或归档，报价不可用，处置安排待核查。` : "";
-  const info = ui.activeTab === "positions" ? ["行情", liveFeedSummary, ...(unavailableSummary ? [unavailableSummary] : []), ...groups.map((g,i)=>`组${i+1}：${g.state}，心跳 ${formatClock(g.lastPongAt)}${g.error ? `，${g.error}` : ""}`)] : ui.activeTab === "market" ? ["扫描", `最近完成 ${formatDate(s.lastScanAt)} · ${s.scanning ? "扫描中" : "等待下一轮"}`, s.lastError || s.categoryError || `监控 ${formatCount(ui.displayCandidateCount)} 个交易周期，已选中 ${formatCount(ui.candidateCount)} 个`] : ["记录", `最近成功 ${formatClock(ui.tradeRecordsLoadedAt || null)}`, ui.tradeRecordsError || (syncingRecords ? "正在同步后续交易记录。" : ui.tradeRecordsLoaded ? "记录已同步；无新成交也属于正常。" : "打开记录后读取")];
+  const liveFeedSummary = groups.length ? `${groups.filter(g=>g.state === "READY").length}/${groups.length} 组就绪 · ${groups.reduce((n,g)=>n+g.readyBookCount,0)}/${groups.reduce((n,g)=>n+g.tokenCount,0)} 盘口完整` : state.feed === "unavailable" ? "暂无可用订阅。停用持仓仍低频核查。" : "暂无就绪的行情订阅。";
+  const unavailableSummary = state.unavailableCount ? `另有 ${formatCount(state.unavailableCount)} 笔持仓已停用或归档，报价不可用，处置待核查。` : "";
+  const info = ui.activeTab === "positions" ? ["行情", liveFeedSummary, ...(unavailableSummary ? [unavailableSummary] : []), ...groups.map((g,i)=>`组${i+1}：${g.state}，心跳 ${formatClock(g.lastPongAt)}${g.error ? `，${g.error}` : ""}`)] : ui.activeTab === "market" ? ["扫描", `最近完成 ${formatDate(s.lastScanAt)} · ${s.scanning ? "扫描中" : "等待下一轮"}`, s.lastError || s.categoryError || `监控 ${formatCount(ui.displayCandidateCount)} 个交易周期，已选 ${formatCount(ui.candidateCount)} 个`] : ["记录", `最近成功 ${formatClock(ui.tradeRecordsLoadedAt || null)}`, ui.tradeRecordsError || (syncingRecords ? "同步交易记录中" : ui.tradeRecordsLoaded ? "记录已同步" : "打开记录后读取")];
   const freshness = currentDashboard?.serviceFreshness;
   if (freshness && ui.dashboardAt && !ui.dashboardError && Date.now() - ui.dashboardAt <= 10000) {
     const key = ui.activeTab === "positions" ? "settlement" : ui.activeTab === "market" ? "discovery" : null;
@@ -1997,7 +1997,7 @@ function renderStatus() {
     if (key && query?.enabled) {
       const label = key === "settlement" ? "结算查询" : "市场扫描";
       const status = {ok:"正常",attention:"需关注",retrying:"重试中",starting:"首次核查中",deferred:"等待存储恢复"}[query.status] || "待核查";
-      info.push(`${label}：${status}；最近成功 ${formatDate(query.lastSuccessAt)}；连续失败 ${formatCount(query.consecutiveFailures)} 次${query.error ? `（${query.error}）` : ""}${query.affectedMarketCount ? `；影响 ${formatCount(query.affectedMarketCount)} 个市场` : ""}`);
+      info.push(`${label} ${status} · 最近成功 ${formatDate(query.lastSuccessAt)} · 连续失败 ${formatCount(query.consecutiveFailures)} 次${query.error ? `（${query.error}）` : ""}${query.affectedMarketCount ? ` · 影响 ${formatCount(query.affectedMarketCount)} 个市场` : ""}`);
     }
   }
   $("#module-status-label").textContent = suspended ? "TEST后台已停用" : `${info[0]}${ui.activeTab === "records" ? recordsLabel : ({ready:"正常",error:"需关注",warning:"需关注",waiting:"更新中",unavailable:"报价不可用",off:"未连接",unknown:"未确认"}[ui.activeTab === "market" ? state.scan : state.feed])}${ui.activeTab === "positions" && state.unavailableCount ? ` · ${formatCount(state.unavailableCount)} 笔暂无报价` : ""}`;
@@ -2129,9 +2129,9 @@ function drawCurve() {
   const incomplete = curvePoints().some(point => point.incomplete &&
     point.sampledThrough >= view?.from && point.sampledFrom <= view?.to);
   const notices = [];
-  if (ui.performanceError) notices.push("历史更新失败，暂显示上次记录。");
-  if (incomplete) notices.push("部分时段缺少完整估值，曲线仅显示有效观测。");
-  if (estimates.length) notices.push("菱形为缺价仓位按成本暂估的参考点。");
+  if (ui.performanceError) notices.push("更新失败，显示上次记录。");
+  if (incomplete) notices.push("部分时段缺少完整估值。");
+  if (estimates.length) notices.push("菱形表示缺价时按成本暂估。");
   $("#curve-note").hidden = !notices.length;
   $("#curve-note").textContent = notices.join(" ");
   $("#curve-note").title = ui.performanceError || "";
@@ -2148,16 +2148,24 @@ function drawCurve() {
   add("rect", {x:left,y:top,width:w-left-right,height:h-top-bottom}, undefined, clip);
   const plot = {"clip-path":"url(#curve-clip)"};
   if (min-pad <= 0 && max+pad >= 0) add("line", {x1:left,x2:w-right,y1:y(0),y2:y(0),class:"curve-zero"});
+  const shade = add("linearGradient", {id:"curve-shade", gradientUnits:"userSpaceOnUse", x1:0, x2:0, y1:top, y2:h-bottom});
+  add("stop", {offset:0, "stop-opacity":0.24}, undefined, shade);
+  add("stop", {offset:1, "stop-opacity":0}, undefined, shade);
   for (const segment of segments) {
-    if (segment.length > 1) add("polyline", {...plot,points:segment.map(point=>`${x(point.at)},${y(Number(point.pnl))}`).join(" "),class:"curve-line"});
-    else add("circle", {...plot,cx:x(segment[0].at),cy:y(Number(segment[0].pnl)),r:2,class:"curve-point"});
+    if (segment.length > 1) {
+      const points = segment.map(point=>`${x(point.at)},${y(Number(point.pnl))}`).join(" ");
+      // Shade each observed segment separately so missing quotes remain visible.
+      const area = `${x(segment[0].at)},${h-bottom} ${points} ${x(segment.at(-1).at)},${h-bottom}`;
+      add("polygon", {...plot, points:area, fill:"url(#curve-shade)", "aria-hidden":"true"});
+      add("polyline", {...plot,points,class:"curve-line"});
+    } else add("circle", {...plot,cx:x(segment[0].at),cy:y(Number(segment[0].pnl)),r:2,class:"curve-point"});
   }
   const selected = ui.chartIndex === null ? selectable.at(-1) : selectable[Math.min(selectable.length-1,ui.chartIndex)];
   for (const point of estimates) {
     const cx = x(point.at), cy = y(Number(point.pnl)), r = point === selected ? 4.5 : 2.5;
     add("polygon", {points:`${cx},${cy-r} ${cx+r},${cy} ${cx},${cy+r} ${cx-r},${cy}`, class:"curve-estimate"});
   }
-  if (!selected.estimate) add("circle", {...plot,cx:x(selected.at),cy:y(Number(selected.pnl)),r:3.5,class:"curve-point"});
+  if (!selected.estimate) add("circle", {cx:x(selected.at),cy:y(Number(selected.pnl)),r:4,class:"curve-point"});
   if (ui.chartIndex !== null) {
     add("line", {x1:x(selected.at),x2:x(selected.at),y1:top,y2:h-bottom,class:"curve-guide"});
   }
